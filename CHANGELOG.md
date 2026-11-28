@@ -1,4 +1,8 @@
-## [Unreleased]
+## [3.8.0] - 2026-11-28
+
+The registry client follows the registry move: new robots register at
+robotregistryfoundation.org. Minor, not major, so the SDK major keeps matching RCAN 3.x,
+but `RegistryClient.register()` takes new arguments (below).
 
 ### Changed (breaking)
 
