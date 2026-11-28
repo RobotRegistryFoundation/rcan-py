@@ -93,18 +93,6 @@ def test_registry_page_iter():
 # ---------------------------------------------------------------------------
 
 
-def test_register_requires_auth():
-    client = RegistryClient()  # no api_key
-    with pytest.raises(RCANRegistryError, match="API key required"):
-        import asyncio
-
-        asyncio.run(
-            client.register(
-                manufacturer="acme", model="arm", version="v2", device_id="x"
-            )
-        )
-
-
 def test_update_requires_auth():
     client = RegistryClient()
     with pytest.raises(RCANRegistryError, match="API key required"):
@@ -165,26 +153,122 @@ async def test_list_robots_success():
     assert len(page) == 1
 
 
-@pytest.mark.asyncio
-async def test_register_success():
-    client = RegistryClient(api_key="rcan_test_key")
-    result_data = {
-        "rrn": "RRN-000000000043",
-        "uri": "rcan://registry.rcan.dev/acme/arm/v2/unit-002",
-        "registered_at": "2026-03-05T00:00:00Z",
-    }
-    mock_resp = make_mock_response(result_data, status=201)
-    mock_resp.raise_for_status = MagicMock()
+def _keys():
+    from cryptography.hazmat.primitives.asymmetric import ed25519
 
-    mock_httpx_client = AsyncMock()
-    mock_httpx_client.post = AsyncMock(return_value=mock_resp)
-    mock_httpx_client.is_closed = False
-    client._client = mock_httpx_client
+    from rcan.crypto import generate_ml_dsa_keypair
+
+    sk = ed25519.Ed25519PrivateKey.generate()
+    return generate_ml_dsa_keypair(), sk.private_bytes_raw(), sk.public_key().public_bytes_raw()
+
+
+def _rrf_client(resp):
+    c = AsyncMock()
+    c.request = AsyncMock(return_value=resp)
+    c.is_closed = False
+    return c
+
+
+@pytest.mark.asyncio
+async def test_register_signs_exactly_the_fields_rrf_verifies():
+    """RRF (functions/v2/robots/register.ts) verifies the signature over these fields only."""
+    import base64
+
+    from rcan.hybrid import verify_body
+
+    kp, ed_sec, ed_pub = _keys()
+    client = RegistryClient(api_key="rcan_dev_key_must_not_reach_rrf")
+    client._client = AsyncMock()  # rcan.dev must not be called
+    resp = make_mock_response({"rrn": "RRN-000000000016", "registered_at": "2026-11-28T00:00:00Z"}, status=201)
+    client._rrf_client = _rrf_client(resp)
 
     result = await client.register(
-        manufacturer="acme", model="arm", version="v2", device_id="unit-002"
+        name="unit-002", manufacturer="acme", model="arm", firmware_version="2.0",
+        keypair=kp, ed25519_secret=ed_sec, ed25519_public=ed_pub, ruri="rcan://example/acme/arm/unit-002",
     )
-    assert result["rrn"] == "RRN-000000000043"
+
+    assert result["rrn"] == "RRN-000000000016"
+    method, path = client._rrf_client.request.call_args.args[:2]
+    body = client._rrf_client.request.call_args.kwargs["json"]
+    assert (method, path) == ("POST", "/v2/robots/register")
+    assert set(body) == {
+        "name", "manufacturer", "model", "firmware_version", "rcan_version", "ruri",
+        "pq_signing_pub", "pq_kid", "sig",
+    }
+    assert set(body["sig"]) == {"ml_dsa", "ed25519", "ed25519_pub"}
+    assert verify_body(body, base64.b64decode(body["pq_signing_pub"]))
+    client._client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rrf_client_never_carries_the_rcan_dev_api_key():
+    import httpx
+
+    client = RegistryClient(api_key="rcan_dev_key")
+    made = []
+
+    class _Rec(httpx.AsyncClient):
+        def __init__(self, *a, **kw):
+            made.append(kw.get("headers", {}))
+            super().__init__(*a, **kw)
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"rrn": "RRN-000000000011"}))
+    with patch("httpx.AsyncClient", lambda *a, **kw: _Rec(*a, transport=transport, **kw)):
+        await client._rrf_request("GET", "/v2/robots/RRN-000000000011")
+    assert made and all("Authorization" not in h for h in made)
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_register_reports_a_refusal():
+    kp, ed_sec, ed_pub = _keys()
+    client = RegistryClient()
+    resp = make_mock_response({"error": "Signature verification failed"}, status=400)
+    client._rrf_client = _rrf_client(resp)
+    with pytest.raises(RCANRegistryError, match="Signature verification failed"):
+        await client.register(
+            name="x", manufacturer="acme", model="arm", firmware_version="1",
+            keypair=kp, ed25519_secret=ed_sec, ed25519_public=ed_pub,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_410_says_where_to_go():
+    client = RegistryClient(api_key="k")
+    resp = make_mock_response(
+        {"error": "GONE", "message": "rcan.dev no longer issues RRNs.",
+         "register_url": "https://robotregistryfoundation.org/v2/robots/register"},
+        status=410,
+    )
+    resp.url = "https://rcan.dev/api/v1/robots"
+    c = AsyncMock()
+    c.patch = AsyncMock(return_value=resp)
+    c.is_closed = False
+    client._client = c
+    with pytest.raises(RCANRegistryError, match="robotregistryfoundation.org/v2/robots/register"):
+        await client.update("RRN-000000000003", {"description": "x"})
+
+
+@pytest.mark.asyncio
+async def test_get_robot_falls_back_to_rrf():
+    client = RegistryClient()
+    miss = make_mock_response({}, status=404)
+    miss.url = "https://rcan.dev/api/v1/robots/RRN-000000000011"
+    c = AsyncMock()
+    c.get = AsyncMock(return_value=miss)
+    c.is_closed = False
+    client._client = c
+    rrf = {
+        "rrn": "RRN-000000000011", "name": "bob-spec-b-pick-place", "manufacturer": "bob-spec-b-pick-place",
+        "model": "so-arm101", "firmware_version": "1.0", "verification_status": "unverified",
+        "ruri": "rcan://robotregistryfoundation.org/bob-spec-b-pick-place/so-arm101/bob-spec-b-pick-place",
+    }
+    client._rrf_client = _rrf_client(make_mock_response(rrf))
+    entry = await client.get_robot("RRN-000000000011")
+    assert entry.rrn == "RRN-000000000011"
+    assert entry.version == "1.0"
+    assert entry.verification_tier == "unverified"
+    assert client._rrf_client.request.call_args.args[:2] == ("GET", "/v2/robots/RRN-000000000011")
 
 
 @pytest.mark.asyncio
@@ -198,6 +282,9 @@ async def test_get_robot_404():
     mock_httpx_client.is_closed = False
     client._client = mock_httpx_client
 
+    rrf_miss = make_mock_response({"error": "Robot not found"}, status=404)
+    rrf_miss.url = "https://robotregistryfoundation.org/v2/robots/RRN-000099999999"
+    client._rrf_client = _rrf_client(rrf_miss)
     with pytest.raises(RCANRegistryError, match="Not found"):
         await client.get_robot("RRN-000099999999")
 
