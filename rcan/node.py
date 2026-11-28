@@ -16,6 +16,7 @@ Example::
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import urllib.error
@@ -23,6 +24,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional
 
+from rcan.encoding import canonical_json
 from rcan.exceptions import RCANNodeError
 
 __all__ = ["NodeClient"]
@@ -37,12 +39,22 @@ _RRN_PREFIXED = re.compile(r"^RRN-([A-Z0-9]{2,8})-(\d{8,16})$", re.IGNORECASE)
 _RRN_LEGACY = re.compile(r"^RRN-(\d{8,16})$", re.IGNORECASE)
 
 
+def _validate_https_url(url: str) -> None:
+    """Reject non-HTTPS schemes (e.g. file://, http://) before urllib opens them."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RCANNodeError(
+            f"Refusing non-HTTPS node URL: {url!r} (only https:// is permitted)"
+        )
+
+
 def _http_get(url: str, timeout: int) -> dict[str, Any]:
     """Perform a simple GET request and return parsed JSON.
 
     Raises:
-        RCANNodeError: On network error, timeout, or non-200 HTTP status.
+        RCANNodeError: On non-HTTPS URL, network error, timeout, or non-200 HTTP status.
     """
+    _validate_https_url(url)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "rcan-py/node-client", "Accept": "application/json"},
@@ -59,12 +71,15 @@ def _http_get(url: str, timeout: int) -> dict[str, Any]:
         raise RCANNodeError(f"Timeout fetching {url}") from exc
     except json.JSONDecodeError as exc:
         raise RCANNodeError(f"Invalid JSON response from {url}: {exc}") from exc
+    except RCANNodeError:
+        raise
     except Exception as exc:
         raise RCANNodeError(f"Unexpected error fetching {url}: {exc}") from exc
 
 
 def _http_get_optional(url: str, timeout: int) -> Optional[dict[str, Any]]:
     """Like ``_http_get`` but returns ``None`` on 404."""
+    _validate_https_url(url)
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "rcan-py/node-client", "Accept": "application/json"},
@@ -83,6 +98,8 @@ def _http_get_optional(url: str, timeout: int) -> Optional[dict[str, Any]]:
         raise RCANNodeError(f"Timeout fetching {url}") from exc
     except json.JSONDecodeError as exc:
         raise RCANNodeError(f"Invalid JSON response from {url}: {exc}") from exc
+    except RCANNodeError:
+        raise
     except Exception as exc:
         raise RCANNodeError(f"Unexpected error fetching {url}: {exc}") from exc
 
@@ -141,17 +158,23 @@ class NodeClient:
     def get_node_manifest(self, node_url: str) -> dict[str, Any]:
         """Fetch ``/.well-known/rcan-node.json`` from *node_url*.
 
+        Validates the returned manifest via :meth:`verify_node` (including
+        cryptographic verification of ``manifest_signature`` if present).
+
         Args:
-            node_url: Base URL of the registry node.
+            node_url: Base URL of the registry node (must be ``https://``).
 
         Returns:
             Parsed node manifest dict.
 
         Raises:
-            RCANNodeError: On network failure or bad response.
+            RCANNodeError: On network failure, bad response, or invalid manifest.
         """
         url = node_url.rstrip("/") + "/.well-known/rcan-node.json"
-        return _http_get(url, self.timeout)
+        manifest = _http_get(url, self.timeout)
+        if not self.verify_node(manifest):
+            raise RCANNodeError(f"Invalid or untrusted node manifest from {node_url}")
+        return manifest
 
     def list_nodes(self) -> list[dict[str, Any]]:
         """Get list of known registry nodes from the root node.
@@ -285,5 +308,33 @@ class NodeClient:
         # node_type must be in valid set
         if node_manifest.get("node_type") not in _VALID_NODE_TYPES:
             return False
+
+        # If manifest_signature is present, cryptographically verify the Ed25519
+        # self-signature over canonical JSON with manifest_signature excluded.
+        manifest_sig = node_manifest.get("manifest_signature")
+        if manifest_sig is not None:
+            if not isinstance(manifest_sig, dict):
+                return False
+            sig_b64 = manifest_sig.get("sig")
+            if not isinstance(sig_b64, str) or not sig_b64:
+                return False
+            ed_pub_b64 = node_manifest.get("ed25519_public_key")
+            if not isinstance(ed_pub_b64, str) or not ed_pub_b64:
+                pk_str = str(node_manifest.get("public_key", ""))
+                ed_pub_b64 = pk_str[len("ed25519:") :] if pk_str.startswith("ed25519:") else ""
+            if not ed_pub_b64:
+                return False
+            try:
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                    Ed25519PublicKey,
+                )
+
+                pub_bytes = base64.urlsafe_b64decode(ed_pub_b64 + "==")
+                sig_bytes = base64.urlsafe_b64decode(sig_b64 + "==")
+                pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+                preimage = canonical_json(node_manifest, exclude="manifest_signature")
+                pub.verify(sig_bytes, preimage)
+            except Exception:
+                return False
 
         return True

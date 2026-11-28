@@ -75,7 +75,7 @@ def _normalize_agent(agent: dict[str, Any] | None) -> list[dict[str, Any]] | Non
             "default": True,
             "models": [
                 {
-                    "provider": agent["provider"],
+                    "provider": agent.get("provider"),
                     "model": agent.get("model"),
                     "role": "primary",
                 }
@@ -303,7 +303,7 @@ def from_manifest(path: str | Path) -> ManifestInfo:
     _validate_voice_block(voice_block, robot_name)
     voice = voice_block if isinstance(voice_block, dict) else None
 
-    public_resolver = f"https://rcan.dev/r/{rrn}" if rrn else None
+    public_resolver = f"https://robotregistryfoundation.org/r/{rrn}" if rrn else None
 
     return ManifestInfo(
         rrn=rrn,

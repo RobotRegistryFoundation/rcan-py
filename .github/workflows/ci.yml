@@ -21,6 +21,5 @@ jobs:
       - name: Type check with mypy
         run: |
           pip install mypy types-PyYAML
-          mypy rcan/ --ignore-missing-imports --strict-optional --no-error-summary || true
-          # || true for now — fix errors progressively
+          mypy rcan/ --ignore-missing-imports --strict-optional
       - run: python -m pytest tests/ -v

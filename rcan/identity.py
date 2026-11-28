@@ -87,7 +87,7 @@ def role_from_jwt_level(level: float) -> Optional[Role]:
 
 # v1.x code imported LevelOfAssurance. Keep a shim so existing callsites
 # continue to work during migration; remove in v3.0.
-LevelOfAssurance = Role  # type: ignore[assignment]
+LevelOfAssurance = Role
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +278,28 @@ def extract_identity_from_jwt(token: str) -> IdentityRecord:
 # ---------------------------------------------------------------------------
 
 
+# Scopes explicitly permitted for non-hierarchical roles.
+# CONTRIBUTOR (JWT 2.5) is scoped to idle compute donation + read scopes only;
+# M2M_PEER (JWT 4.0) is scoped to peer operational control + read scopes only
+# (NOT admin/config/training/authority/safety).
+_CONTRIBUTOR_ALLOWED_SCOPES: frozenset[str] = frozenset(
+    {"status", "discover", "chat", "observer", "contribute"}
+)
+_M2M_PEER_ALLOWED_SCOPES: frozenset[str] = frozenset(
+    {"status", "discover", "chat", "observer", "contribute", "control", "teleop"}
+)
+
+_POLICY_SCOPE_ATTR: dict[str, str] = {
+    "discover": "min_role_for_discover",
+    "status": "min_role_for_status",
+    "chat": "min_role_for_chat",
+    "control": "min_role_for_control",
+    "teleop": "min_role_for_control",
+    "safety": "min_role_for_safety",
+    "estop": "min_role_for_safety",
+}
+
+
 def validate_role_for_scope(
     role: Role,
     scope: str,
@@ -285,18 +307,60 @@ def validate_role_for_scope(
 ) -> tuple[bool, str]:
     """Check whether *role* meets the minimum requirement for *scope*.
 
+    Non-hierarchical roles (``CONTRIBUTOR`` and ``M2M_PEER``) are checked
+    against their explicit scope allowlists rather than raw numeric ordering so
+    that ``CONTRIBUTOR`` cannot escalate to ``control``/``teleop`` and
+    ``M2M_PEER`` cannot escalate to ``ADMIN`` scopes.
+
     Returns:
         ``(True, "")`` on success, ``(False, reason)`` on failure.
     """
-    required = SCOPE_MIN_ROLE.get(scope.lower())
-    if required is None:
+    scope_key = scope.lower()
+    known_required = SCOPE_MIN_ROLE.get(scope_key)
+    is_unknown_scope = known_required is None
+    required: Role
+    if known_required is None:
         # Unknown scope — apply OPERATOR as a safe default
         required = Role.OPERATOR
         log.debug(
             "validate_role_for_scope: unknown scope %r; applying OPERATOR minimum",
             scope,
         )
+    else:
+        required = known_required
 
+    # Apply explicit LoaPolicy override if provided
+    if policy is not None:
+        attr = _POLICY_SCOPE_ATTR.get(scope_key)
+        if attr is not None:
+            required = getattr(policy, attr)
+
+    # Non-hierarchical role enforcement:
+    # CONTRIBUTOR is restricted to _CONTRIBUTOR_ALLOWED_SCOPES (never control/teleop/admin)
+    if role == Role.CONTRIBUTOR:
+        if scope_key in _CONTRIBUTOR_ALLOWED_SCOPES and (
+            policy is None or required in (Role.GUEST, Role.CONTRIBUTOR)
+        ):
+            return True, ""
+        return False, (
+            f"Scope {scope!r} is not permitted for CONTRIBUTOR "
+            f"(requires {required.name}, level {ROLE_TO_JWT_LEVEL[required]})"
+        )
+
+    # M2M_PEER is restricted to _M2M_PEER_ALLOWED_SCOPES (or unknown scopes whose
+    # effective minimum is <= OPERATOR); never ADMIN/CREATOR/M2M_TRUSTED scopes.
+    if role == Role.M2M_PEER:
+        if (
+            scope_key in _M2M_PEER_ALLOWED_SCOPES
+            or (is_unknown_scope and required <= Role.OPERATOR)
+        ) and required <= Role.OPERATOR:
+            return True, ""
+        return False, (
+            f"Scope {scope!r} requires {required.name} (level {ROLE_TO_JWT_LEVEL[required]}), "
+            f"which is not permitted for M2M_PEER"
+        )
+
+    # Hierarchical roles (GUEST, OPERATOR, ADMIN, CREATOR, M2M_TRUSTED)
     if role >= required:
         return True, ""
     return False, (
@@ -312,6 +376,22 @@ def validate_loa_for_scope(
     min_loa_overrides: Optional[dict[str, int]] = None,
     policy: Optional[LoaPolicy] = None,
 ) -> tuple[bool, str]:
+    if min_loa_overrides and scope.lower() in min_loa_overrides:
+        override_val = min_loa_overrides[scope.lower()]
+        try:
+            override_role = Role(override_val)
+        except ValueError:
+            override_role = role_from_jwt_level(float(override_val)) or Role.OPERATOR
+        if loa == Role.CONTRIBUTOR and scope.lower() not in _CONTRIBUTOR_ALLOWED_SCOPES:
+            return False, f"Scope {scope!r} is not permitted for CONTRIBUTOR"
+        if loa == Role.M2M_PEER and override_role > Role.OPERATOR:
+            return False, f"Scope {scope!r} requires {override_role.name}, not permitted for M2M_PEER"
+        if loa >= override_role:
+            return True, ""
+        return False, (
+            f"Scope {scope!r} requires {override_role.name} (override), "
+            f"but caller has {loa.name}"
+        )
     return validate_role_for_scope(loa, scope, policy)
 
 

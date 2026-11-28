@@ -150,6 +150,37 @@ class TestVerifyNode:
     def test_empty_dict(self):
         assert self.client.verify_node({}) is False
 
+    def test_verify_node_checks_manifest_signature(self):
+        """Regression: manifest_signature must be cryptographically verified when present."""
+        import base64
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from rcan.encoding import canonical_json
+
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.urlsafe_b64encode(priv.public_key().public_bytes_raw()).rstrip(b"=").decode()
+        manifest = {
+            **VALID_MANIFEST,
+            "public_key": f"ed25519:{pub_b64}",
+            "ed25519_public_key": pub_b64,
+        }
+        sig_b64 = (
+            base64.urlsafe_b64encode(priv.sign(canonical_json(manifest)))
+            .rstrip(b"=")
+            .decode()
+        )
+        manifest["manifest_signature"] = {"alg": "ed25519", "kid": "k1", "sig": sig_b64}
+        assert self.client.verify_node(manifest) is True
+
+        tampered = {**manifest, "operator": "evil"}
+        assert self.client.verify_node(tampered) is False
+
+    def test_non_https_url_rejected(self):
+        """Regression: file:// and http:// node URLs must be rejected before urlopen."""
+        with pytest.raises(RCANNodeError, match="non-HTTPS"):
+            self.client.get_node_manifest("file:///etc/passwd")
+        with pytest.raises(RCANNodeError, match="non-HTTPS"):
+            self.client.get_node_manifest("http://insecure.rcan.dev")
+
 
 # ---------------------------------------------------------------------------
 # get_node_manifest

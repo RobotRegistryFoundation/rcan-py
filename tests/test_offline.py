@@ -137,6 +137,25 @@ class TestOfflineModeManager:
         assert allowed is False
         assert "principal" in reason.lower() or "authorized" in reason.lower()
 
+    def test_substring_estop_command_does_not_bypass_offline(self):
+        """Regression: 'cancel_estop' must NOT bypass offline checks via substring match."""
+        mgr = OfflineModeManager()
+        mgr.go_offline()
+        msg = make_msg(cmd="cancel_estop")
+        allowed, _ = mgr.can_accept_command(msg, local_network=False)
+        assert allowed is False
+
+    def test_anonymous_sender_blocked_offline(self):
+        """Regression: missing sender_owner_id must fail closed offline."""
+        mgr = OfflineModeManager()
+        mgr.go_offline()
+        msg = make_msg(cmd="move_forward")
+        allowed, reason = mgr.can_accept_command(
+            msg, local_network=True, sender_owner_id=None, robot_owner_id=OWNER_A
+        )
+        assert allowed is False
+        assert "sender_owner_id" in reason or "anonymous" in reason.lower()
+
     def test_get_status_online(self):
         mgr = OfflineModeManager()
         status = mgr.get_status()

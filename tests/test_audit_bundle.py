@@ -155,43 +155,81 @@ def test_verify_bundle_kid_resolver_callable():
 
 
 def test_verify_bundle_handles_hybrid_bundle_signature():
-    """Aggregator-emitted bundles use a nested sig dict (Ed25519 + ML-DSA-65)."""
+    """Aggregator-emitted hybrid bundles verify BOTH Ed25519 and ML-DSA-65."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from rcan.crypto import generate_ml_dsa_keypair
 
     priv = Ed25519PrivateKey.generate()
-    bundle_json = _build_signed_bundle_hybrid(priv, kid="hybrid-bundle-kid")
+    pq_kp = generate_ml_dsa_keypair()
+    bundle_json = _build_signed_bundle_hybrid(priv, pq_kp, kid="hybrid-bundle-kid")
     pubkey_pem = _pubkey_pem(priv)
 
     result = verify_bundle(
         bundle_json,
         mode=VerifyMode.AGGREGATOR_TRUST,
         kid_to_pem={"hybrid-bundle-kid": pubkey_pem},
+        kid_to_pq_pub={"hybrid-bundle-kid": pq_kp.public_key_bytes},
     )
     assert result.bundle_signature_ok is True
     assert result.all_ok is True
 
+    # Without kid_to_pq_pub, hybrid verification MUST fail closed (v3.2 profile freeze)
+    fail_no_pq = verify_bundle(
+        bundle_json,
+        mode=VerifyMode.AGGREGATOR_TRUST,
+        kid_to_pem={"hybrid-bundle-kid": pubkey_pem},
+    )
+    assert fail_no_pq.bundle_signature_ok is False
+    assert fail_no_pq.all_ok is False
+
 
 def test_verify_bundle_handles_hybrid_artifact_signature_strict():
-    """STRICT mode also handles inner artifacts whose sig is the hybrid shape."""
+    """STRICT mode verifies BOTH Ed25519 and ML-DSA-65 on inner hybrid artifacts."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from rcan.crypto import generate_ml_dsa_keypair
 
     bundle_priv = Ed25519PrivateKey.generate()
+    bundle_pq = generate_ml_dsa_keypair()
     artifact_priv = Ed25519PrivateKey.generate()
+    artifact_pq = generate_ml_dsa_keypair()
 
-    artifact = _build_signed_artifact_hybrid(artifact_priv, kid="hybrid-art-kid")
+    artifact = _build_signed_artifact_hybrid(
+        artifact_priv, artifact_pq, kid="hybrid-art-kid"
+    )
     bundle_json = _build_signed_bundle_hybrid(
-        bundle_priv, kid="hybrid-bundle-kid", artifacts=[artifact]
+        bundle_priv, bundle_pq, kid="hybrid-bundle-kid", artifacts=[artifact]
     )
 
     kid_to_pem = {
         "hybrid-bundle-kid": _pubkey_pem(bundle_priv),
         "hybrid-art-kid": _pubkey_pem(artifact_priv),
     }
-    result = verify_bundle(bundle_json, mode=VerifyMode.STRICT, kid_to_pem=kid_to_pem)
+    kid_to_pq_pub = {
+        "hybrid-bundle-kid": bundle_pq.public_key_bytes,
+        "hybrid-art-kid": artifact_pq.public_key_bytes,
+    }
+    result = verify_bundle(
+        bundle_json,
+        mode=VerifyMode.STRICT,
+        kid_to_pem=kid_to_pem,
+        kid_to_pq_pub=kid_to_pq_pub,
+    )
     assert result.bundle_signature_ok is True
     assert len(result.artifact_results) == 1
     assert result.artifact_results[0].ok is True
     assert result.all_ok is True
+
+    # Tampered ml_dsa signature must fail even when Ed25519 half is valid
+    bundle_dict = json.loads(bundle_json)
+    bundle_dict["bundle_signature"]["sig"]["ml_dsa"] = base64.b64encode(b"fake").decode()
+    bad_pq = verify_bundle(
+        json.dumps(bundle_dict),
+        mode=VerifyMode.STRICT,
+        kid_to_pem=kid_to_pem,
+        kid_to_pq_pub=kid_to_pq_pub,
+    )
+    assert bad_pq.bundle_signature_ok is False
+    assert bad_pq.all_ok is False
 
 
 def test_verify_bundle_rejects_hybrid_sig_missing_ed25519():
@@ -272,9 +310,10 @@ def _build_signed_artifact(priv, *, kid: str) -> Artifact:
     )
 
 
-def _build_signed_bundle_hybrid(priv, *, kid: str, artifacts=None) -> str:
+def _build_signed_bundle_hybrid(priv, pq_kp, *, kid: str, artifacts=None) -> str:
     """Build a bundle whose bundle_signature.sig is the nested hybrid shape."""
     from cryptography.hazmat.primitives import serialization
+    from rcan.crypto import sign_ml_dsa
 
     bundle = AuditBundle.new(
         rrn="RRN-000000000002",
@@ -284,6 +323,7 @@ def _build_signed_bundle_hybrid(priv, *, kid: str, artifacts=None) -> str:
     payload = bundle.to_dict()
     canon = canonical_json(payload, exclude="bundle_signature")
     sig = priv.sign(canon)
+    ml_sig = sign_ml_dsa(pq_kp, canon)
     pub_raw = priv.public_key().public_bytes(
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
@@ -293,14 +333,16 @@ def _build_signed_bundle_hybrid(priv, *, kid: str, artifacts=None) -> str:
         "alg": ["Ed25519", "ML-DSA-65"],
         "sig": {
             "ed25519": base64.b64encode(sig).decode("ascii"),
-            "ml_dsa": "ZmFrZS1tbC1kc2Etc2lnbmF0dXJlLXBsYWNlaG9sZGVy",
+            "ml_dsa": base64.b64encode(ml_sig).decode("ascii"),
             "ed25519_pub": base64.b64encode(pub_raw).decode("ascii"),
         },
     }
     return json.dumps(payload)
 
 
-def _build_signed_artifact_hybrid(priv, *, kid: str) -> Artifact:
+def _build_signed_artifact_hybrid(priv, pq_kp, *, kid: str) -> Artifact:
+    from rcan.crypto import sign_ml_dsa
+
     body = {
         "artifact_type": "cert-gateway-authority",
         "schema_version": "1.0",
@@ -309,6 +351,7 @@ def _build_signed_artifact_hybrid(priv, *, kid: str) -> Artifact:
     }
     canon = canonical_json(body, exclude="artifact_signature")
     sig = priv.sign(canon)
+    ml_sig = sign_ml_dsa(pq_kp, canon)
     return Artifact(
         artifact_type=body["artifact_type"],
         schema_version=body["schema_version"],
@@ -319,7 +362,7 @@ def _build_signed_artifact_hybrid(priv, *, kid: str) -> Artifact:
             alg=["Ed25519", "ML-DSA-65"],
             sig={
                 "ed25519": base64.b64encode(sig).decode("ascii"),
-                "ml_dsa": "ZmFrZS1tbC1kc2Etc2lnbmF0dXJlLXBsYWNlaG9sZGVy",
+                "ml_dsa": base64.b64encode(ml_sig).decode("ascii"),
             },
         ),
     )
