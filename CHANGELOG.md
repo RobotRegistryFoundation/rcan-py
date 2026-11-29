@@ -4,7 +4,7 @@
 
 - `canonical_json` now writes RFC 8785 canonical JSON, as rcan-spec
   `audit-bundle-v1.md` claims and as the reference verifier and rcan-ts write
-  it (proposed spec text: RobotRegistryFoundation/rcan-spec#223, #224):
+  it (spec text: RobotRegistryFoundation/rcan-spec#223, #224, merged 2026-11-29):
   - Members sort by UTF-16 code units instead of code points. The two differ
     only for names that mix characters above U+FFFF with U+E000–U+FFFF.
   - Numbers are binary64 values written as ECMAScript writes them:
@@ -23,6 +23,33 @@
   rcan-ts's.
 - `tests/fixtures/canonical-json-v1.json` follows rcan-spec#224 (new vectors
   and `error_cases`).
+
+## [3.8.0] - 2026-11-28
+
+The registry client follows the registry move: new robots register at
+robotregistryfoundation.org. Minor, not major, so the SDK major keeps matching RCAN 3.x,
+but `RegistryClient.register()` takes new arguments (below).
+
+### Changed (breaking)
+
+- `RegistryClient.register()` registers at robotregistryfoundation.org
+  (`POST /v2/robots/register`), the registry of record. rcan.dev stopped issuing RRNs
+  on 2026-11-28 (rcan-spec#252) and answers the old call with 410, because the two
+  registries kept separate counters and could give one number to two robots.
+  Registration is now an RCAN 3.0 signed body: pass `name`, `manufacturer`, `model`,
+  `firmware_version` and the robot's keys (`keypair`, `ed25519_secret`,
+  `ed25519_public`). The old `version`, `device_id` and `metadata` arguments and the
+  API-key requirement are gone; RRF records the public key and checks later requests
+  against it.
+
+### Fixed
+
+- `RegistryClient.get_robot()` falls back to RRF's `GET /v2/robots/<rrn>` when rcan.dev
+  has no such robot, so robots registered at RRF can be looked up. `RegistryEntry`
+  reads RRF's field names (`ruri`, `firmware_version`, `verification_status`).
+- A 410 or a registry's own `error` message is reported in `RCANRegistryError`
+  instead of a bare HTTP error.
+- Requests to RRF use their own HTTP client, so a rcan.dev API key is never sent there.
 
 ## [3.7.0] - 2026-10-16
 

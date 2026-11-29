@@ -1,5 +1,10 @@
 """
-RCAN Registry Client — query and register robots with rcan.dev.
+RCAN Registry Client — look robots up and register them.
+
+New robots register at robotregistryfoundation.org (RRF), the registry of record:
+rcan.dev stopped issuing RRNs on 2026-11-28 (rcan-spec #252) because the two kept
+separate counters. Registration is an RCAN 3.0 signed body (ML-DSA-65 + Ed25519);
+no API key is involved. Lookups still start at rcan.dev and fall back to RRF.
 
 Requires the ``httpx`` optional dependency:
     pip install rcan[http]
@@ -15,15 +20,20 @@ Example:
         robot = await client.get_robot("RRN-000000000042")
         print(robot.uri)
 
-        # Register (requires API key)
-        client = RegistryClient(api_key="rcan_...")
+        # Register at RRF (signed with the robot's keys; no API key)
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from rcan.crypto import generate_ml_dsa_keypair
+        ed = ed25519.Ed25519PrivateKey.generate()
         result = await client.register(
+            name="unit-001",
             manufacturer="acme",
             model="robotarm",
-            version="v2",
-            device_id="unit-001",
+            firmware_version="2.0",
+            keypair=generate_ml_dsa_keypair(),
+            ed25519_secret=ed.private_bytes_raw(),
+            ed25519_public=ed.public_key().public_bytes_raw(),
         )
-        print(result["rrn"])  # RRN-000000000043
+        print(result["rrn"])
 
     asyncio.run(main())
 """
@@ -75,6 +85,8 @@ def _run_sync(coro):  # type: ignore[no-untyped-def]
 
 DEFAULT_BASE_URL = "https://rcan.dev"
 DEFAULT_TIMEOUT = 10.0
+#: The registry of record: new robots register here (rcan-spec #243, #252).
+RRF_REGISTRY_URL = "https://robotregistryfoundation.org"
 
 
 class RegistryClient:
@@ -97,11 +109,14 @@ class RegistryClient:
         api_key: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = DEFAULT_TIMEOUT,
+        rrf_url: str = RRF_REGISTRY_URL,
     ) -> None:
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
+        self._rrf_url = rrf_url.rstrip("/")
         self._timeout = timeout
         self._client: Any = None  # httpx.AsyncClient — lazy init
+        self._rrf_client: Any = None  # separate client for RRF, no API key
 
     # ------------------------------------------------------------------
     # Read operations
@@ -120,7 +135,13 @@ class RegistryClient:
         Raises:
             RCANRegistryError: If the robot is not found or request fails.
         """
-        data = await self._get(f"/api/v1/robots/{rrn}")
+        try:
+            data = await self._get(f"/api/v1/robots/{rrn}")
+        except RCANRegistryError as exc:
+            # Robots registered since 2026-11-28 live only at RRF.
+            if "404" not in str(exc):
+                raise
+            data = await self._rrf_request("GET", f"/v2/robots/{rrn}")
         return RegistryEntry.from_dict(data)
 
     async def list_robots(
@@ -183,38 +204,61 @@ class RegistryClient:
 
     async def register(
         self,
+        *,
+        name: str,
         manufacturer: str,
         model: str,
-        version: str,
-        device_id: str,
-        metadata: dict[str, Any] | None = None,
+        firmware_version: str,
+        keypair: Any,
+        ed25519_secret: bytes,
+        ed25519_public: bytes,
+        rcan_version: str = SPEC_VERSION,
+        ruri: str | None = None,
+        owner_uid: str | None = None,
     ) -> dict[str, Any]:
         """
-        Register a new robot and mint an RRN.
+        Register a new robot at robotregistryfoundation.org and mint an RRN.
+
+        The body is signed with the robot's own keys (RCAN 3.0 §2.2): RRF records
+        ``pq_signing_pub`` and checks later requests against it. No API key is used.
+        Keep the keys; they are how the robot proves it is this RRN.
 
         Args:
-            manufacturer: Manufacturer slug (e.g. ``"acme"``).
-            model:        Model slug (e.g. ``"robotarm"``).
-            version:      Hardware version (e.g. ``"v2"``).
-            device_id:    Per-unit identifier.
-            metadata:     Optional metadata dict (description, weight_kg, dof, etc.)
+            name:             Robot name (e.g. ``"unit-001"``).
+            manufacturer:     Manufacturer (e.g. ``"acme"``).
+            model:            Model (e.g. ``"robotarm"``).
+            firmware_version: Firmware version (e.g. ``"2.0"``).
+            keypair:          :class:`rcan.crypto.MlDsaKeyPair` with its secret key.
+            ed25519_secret:   32-byte raw Ed25519 private key.
+            ed25519_public:   32-byte raw Ed25519 public key.
+            rcan_version:     RCAN version the robot speaks (default: this library's).
+            ruri:             Optional RURI for the robot.
+            owner_uid:        Optional owner id.
 
         Returns:
-            Dict with keys: ``rrn``, ``uri``, ``registered_at``, ``verification_tier``.
+            RRF's answer, including ``rrn`` and ``registered_at``.
 
         Raises:
-            RCANRegistryError: If registration fails or API key is missing.
+            RCANRegistryError: If RRF refuses the registration.
         """
-        self._require_auth()
-        payload = {
+        from rcan.hybrid import sign_body
+
+        # Exactly the fields RRF verifies; anything else would change the signed bytes.
+        fields: dict[str, Any] = {
+            "name": name,
             "manufacturer": manufacturer,
             "model": model,
-            "version": version,
-            "device_id": device_id,
-            "rcan_version": SPEC_VERSION,  # single source of truth: rcan/message.py
-            "metadata": metadata or {},
+            "firmware_version": firmware_version,
+            "rcan_version": rcan_version,
         }
-        return await self._post("/api/v1/robots", payload)
+        if ruri:
+            fields["ruri"] = ruri
+        if owner_uid:
+            fields["owner_uid"] = owner_uid
+        body = sign_body(
+            keypair, fields, ed25519_secret=ed25519_secret, ed25519_public=ed25519_public
+        )
+        return await self._rrf_request("POST", "/v2/robots/register", body)
 
     async def update(self, rrn: str, metadata: dict[str, Any]) -> dict[str, Any]:
         """
@@ -269,6 +313,29 @@ class RegistryClient:
             )
         return self._client
 
+    async def _rrf_request(self, method: str, path: str, payload: dict | None = None) -> dict:
+        """A request to RRF on its own client: the rcan.dev API key is never sent there."""
+        try:
+            import httpx
+        except ImportError:
+            raise ImportError(
+                "httpx is required for the registry client. "
+                "Install with: pip install rcan[http]"
+            )
+        if self._rrf_client is None or self._rrf_client.is_closed:
+            self._rrf_client = httpx.AsyncClient(
+                base_url=self._rrf_url,
+                headers={"User-Agent": "rcan-py", "Accept": "application/json"},
+                timeout=self._timeout,
+            )
+        try:
+            resp = await self._rrf_client.request(method, path, json=payload)
+        except Exception as exc:
+            if "timeout" in str(exc).lower():
+                raise RCANTimeoutError(f"Registry request timed out: {path}") from exc
+            raise RCANRegistryError(f"Registry {method} failed: {exc}") from exc
+        return self._handle_response(resp)
+
     async def _get(self, path: str, params: dict | None = None) -> dict:
         client = await self._get_client()
         try:
@@ -304,6 +371,22 @@ class RegistryClient:
                 raise RCANRegistryError("Unauthorized — check your API key")
             if resp.status_code == 429:
                 raise RCANRegistryError("Rate limited — slow down requests")
+            if resp.status_code == 410:
+                try:
+                    moved = resp.json()
+                except ValueError:
+                    moved = {}
+                raise RCANRegistryError(
+                    f"Gone (410): {moved.get('message') or resp.url}"
+                    + (f" Register at {moved['register_url']}." if moved.get("register_url") else "")
+                )
+            if resp.status_code >= 400:
+                try:
+                    detail = resp.json().get("error")
+                except (ValueError, AttributeError):
+                    detail = None
+                if detail:
+                    raise RCANRegistryError(f"Registry refused ({resp.status_code}): {detail}")
             resp.raise_for_status()
             return resp.json()
         except RCANRegistryError:
@@ -322,6 +405,8 @@ class RegistryClient:
         """Close the underlying HTTP client."""
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+        if self._rrf_client and not self._rrf_client.is_closed:
+            await self._rrf_client.aclose()
 
     async def __aenter__(self) -> "RegistryClient":
         return self
@@ -351,7 +436,7 @@ class RegistryEntry:
 
     @property
     def uri(self) -> RobotURI | None:
-        uri_str = self._data.get("uri") or self._data.get("rcan_uri")
+        uri_str = self._data.get("uri") or self._data.get("rcan_uri") or self._data.get("ruri")
         if uri_str:
             try:
                 return RobotURI.parse(uri_str)
@@ -369,11 +454,15 @@ class RegistryEntry:
 
     @property
     def version(self) -> str:
-        return self._data.get("version", "")
+        return self._data.get("version") or self._data.get("firmware_version", "")
 
     @property
     def verification_tier(self) -> str:
-        return self._data.get("verification_tier", "community")
+        return (
+            self._data.get("verification_tier")
+            or self._data.get("verification_status")
+            or "community"
+        )
 
     @property
     def metadata(self) -> dict[str, Any]:
