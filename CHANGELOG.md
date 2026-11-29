@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+## [3.9.0] - 2026-11-29
+
+Two spec changes that landed on 2026-11-29: RFC 8785 canonical JSON (rcan-spec#224) and
+message signing v1 (rcan-spec#255). Minor, not major: existing signatures over ordinary
+values are unchanged, and the new message signing sits beside the old functions.
+
 ### Added
 
 - `rcan.message_signing` (`sign_message_v1`, `verify_message_v1`): RCAN message
