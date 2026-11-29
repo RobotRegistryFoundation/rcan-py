@@ -67,6 +67,7 @@ from rcan.compliance import (
 )
 from rcan.encoding import canonical_json
 from rcan.hybrid import sign_body, verify_body
+from rcan.message_signing import sign_message_v1, verify_message_v1
 
 # v3.6 — Appendix C Physical Assurance Profile (informative). Types
 # (GateDecision, Envelope, Finding, Decision) live in rcan.assurance.
@@ -315,6 +316,8 @@ __all__ = [
     "canonical_json",
     "sign_body",
     "verify_body",
+    "sign_message_v1",
+    "verify_message_v1",
     # v3.6 — Appendix C physical assurance (informative)
     "ASSURANCE_LEVELS",
     "BE_LEVELS",

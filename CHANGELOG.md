@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Added
+
+- `rcan.message_signing` (`sign_message_v1`, `verify_message_v1`): RCAN message
+  signing v1 (rcan-spec `spec/message-signing-v1.md`, #255). The signature covers the
+  message exactly as sent, minus `sig`, so `scope`, `loa`, `sender_type` and
+  `delegation_chain` can no longer be changed in transit. Hybrid ML-DSA-65 + Ed25519,
+  both required; `pq_kid` must match the resolved key; `pq_signing_pub` is optional.
+  Verify the parsed JSON you received, not a re-serialized `RCANMessage`.
+- `tests/fixtures/message-signing-v1.json` from rcan-spec; all 17 vectors pass.
+- The legacy `sign_message` / `verify_message` are unchanged for now.
+
 ### Changed
 
 - `canonical_json` now writes RFC 8785 canonical JSON, as rcan-spec
