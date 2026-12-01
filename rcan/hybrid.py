@@ -33,6 +33,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 from typing import Any
 
 from rcan.crypto import HybridSignature, MlDsaKeyPair, sign_hybrid, verify_hybrid
@@ -102,37 +103,74 @@ def sign_body(
     }
 
 
-def verify_body(signed: dict[str, Any], pq_signing_pub: bytes) -> bool:
+def verify_body(
+    signed: dict[str, Any],
+    pq_signing_pub: bytes,
+    *,
+    ed25519_pub: bytes | None = None,
+) -> bool:
     """Verify a :func:`sign_body` payload.
 
-    Strips the ``sig`` field, canonicalizes the remainder, hybrid-verifies
-    against the passed public key.
+    Strips the ``sig`` field, checks key binding (``pq_signing_pub`` and
+    ``pq_kid`` MUST match the caller-supplied trusted ``pq_signing_pub``, and
+    if ``ed25519_pub`` is supplied, ``sig["ed25519_pub"]`` MUST match it),
+    canonicalizes the remainder, and hybrid-verifies both signatures.
+
+    Args:
+        signed:         Signed dict produced by :func:`sign_body`.
+        pq_signing_pub: Trusted raw ML-DSA-65 public key bytes (1952 bytes).
+        ed25519_pub:    Optional trusted 32-byte Ed25519 public key. When
+                        provided, ``sig["ed25519_pub"]`` must match it.
 
     Returns:
-        ``True`` if both signatures verify. ``False`` on any verification
-        failure, malformed input, or missing required fields.
+        ``True`` if both signatures and key bindings verify. ``False`` on any
+        verification failure, key mismatch, malformed input, or missing field.
     """
     try:
         sig = signed.get("sig")
         if not sig or not isinstance(sig, dict):
             return False
         for k in ("ml_dsa", "ed25519", "ed25519_pub"):
-            if k not in sig or not isinstance(sig[k], str):
+            if k not in sig or not isinstance(sig[k], str) or not sig[k]:
                 return False
-        if not signed.get("pq_signing_pub"):
+        embedded_pq_pub_b64 = signed.get("pq_signing_pub")
+        if not isinstance(embedded_pq_pub_b64, str) or not embedded_pq_pub_b64:
             return False
+
+        # Bind embedded pq_signing_pub and pq_kid to caller's trusted pq_signing_pub
+        embedded_pq_pub = base64.b64decode(embedded_pq_pub_b64, validate=True)
+        if not hmac.compare_digest(embedded_pq_pub, pq_signing_pub):
+            return False
+        expected_kid = _kid_from_pub(pq_signing_pub)
+        embedded_kid = signed.get("pq_kid")
+        if embedded_kid is not None and embedded_kid != expected_kid:
+            return False
+
+        # Validate embedded Ed25519 public key and bind if caller provided trusted key
+        embedded_ed_pub = base64.b64decode(sig["ed25519_pub"], validate=True)
+        if len(embedded_ed_pub) != 32:
+            return False
+        if ed25519_pub is not None:
+            if len(ed25519_pub) != 32 or not hmac.compare_digest(
+                embedded_ed_pub, ed25519_pub
+            ):
+                return False
+            verified_ed_pub = ed25519_pub
+        else:
+            verified_ed_pub = embedded_ed_pub
+
         rest = {k: v for k, v in signed.items() if k != "sig"}
         message = canonical_json(rest)
         verify_hybrid(
             ml_dsa_public_key_bytes=pq_signing_pub,
-            ed25519_public_key_bytes=base64.b64decode(sig["ed25519_pub"]),
+            ed25519_public_key_bytes=verified_ed_pub,
             message=message,
             hybrid_sig=HybridSignature(
-                ml_dsa_sig=base64.b64decode(sig["ml_dsa"]),
-                ed25519_sig=base64.b64decode(sig["ed25519"]),
-                kid=signed.get("pq_kid", ""),
+                ml_dsa_sig=base64.b64decode(sig["ml_dsa"], validate=True),
+                ed25519_sig=base64.b64decode(sig["ed25519"], validate=True),
+                kid=expected_kid,
             ),
         )
         return True
-    except (RCANSignatureError, KeyError, ValueError, binascii.Error):
+    except (RCANSignatureError, KeyError, ValueError, binascii.Error, TypeError):
         return False

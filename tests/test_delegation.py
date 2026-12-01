@@ -124,8 +124,8 @@ class TestValidateDelegationChain:
         valid, reason = validate_delegation_chain(msg, lambda ruri: None)
         assert valid is True
 
-    def test_unsigned_hop_skipped_with_warning(self):
-        """Unsigned hops have empty signature — validation skips them."""
+    def test_unsigned_hop_rejected_by_default(self):
+        """Unsigned hops fail closed by default; opt-in allow_unsigned=True permits them."""
         msg = make_msg()
         add_delegation_hop(
             msg,
@@ -135,7 +135,36 @@ class TestValidateDelegationChain:
             private_key=None,
         )
         valid, reason = validate_delegation_chain(msg, lambda ruri: None)
-        assert valid is True  # unsigned hops are warned but not rejected
+        assert valid is False
+        assert "unsigned" in reason.lower()
+
+        valid_opt_in, _ = validate_delegation_chain(
+            msg, lambda ruri: None, allow_unsigned=True
+        )
+        assert valid_opt_in is True
+
+    def test_scope_escalation_rejected(self):
+        """§2.7 non-escalation: hop cannot escalate scope from status -> control."""
+        msg = make_msg()
+        add_delegation_hop(
+            msg,
+            issuer_ruri=ROBOT_A,
+            human_subject=HUMAN_A,
+            scope="status",
+            private_key=None,
+        )
+        add_delegation_hop(
+            msg,
+            issuer_ruri=ROBOT_B,
+            human_subject=HUMAN_A,
+            scope="control",
+            private_key=None,
+        )
+        valid, reason = validate_delegation_chain(
+            msg, lambda ruri: None, allow_unsigned=True
+        )
+        assert valid is False
+        assert "escalates scope" in reason.lower()
 
     def test_chain_exceeds_max_depth(self):
         """A chain with >4 hops should be invalid."""

@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from rcan.federation import STOP_VERBS
+
 logger = logging.getLogger(__name__)
 
 # Default cross-owner grace period (1 hour)
@@ -146,10 +148,10 @@ class OfflineModeManager:
         Returns:
             ``(allowed: bool, reason: str)``
         """
-        cmd = getattr(msg, "cmd", "").lower()
+        cmd = str(getattr(msg, "cmd", "")).strip().upper()
 
-        # P66 invariant: ESTOP is NEVER blocked
-        if "estop" in cmd or cmd == "stop":
+        # P66 invariant: exact stop verbs ONLY (never substring match like "cancel_estop")
+        if cmd in STOP_VERBS:
             return True, "ESTOP/STOP always allowed (P66 invariant)"
 
         status = offline_status if offline_status is not None else self.get_status()
@@ -157,21 +159,29 @@ class OfflineModeManager:
         if not status.is_offline:
             return True, "Online — no restrictions"
 
+        if status.elapsed_offline_s > self.offline_grace_s:
+            return False, (
+                f"Offline: quarantine active after {self.offline_grace_s}s offline; "
+                "only stop verbs accepted"
+            )
+
         if not local_network:
             return False, "Offline: only local-network commands accepted"
 
-        # Same owner check
-        is_same_owner = (
-            sender_owner_id is not None
-            and robot_owner_id is not None
-            and sender_owner_id == robot_owner_id
-        )
+        # Fail closed when sender_owner_id is missing (anonymous principal)
+        if not sender_owner_id:
+            return False, "Offline: sender_owner_id is required (anonymous principal blocked)"
 
         # New principal check (not seen before going offline)
-        if sender_owner_id and sender_owner_id not in self._known_owners:
+        if sender_owner_id not in self._known_owners:
             return False, (
                 f"Offline: new principal {sender_owner_id!r} not pre-authorized"
             )
+
+        # Same owner check
+        is_same_owner = (
+            robot_owner_id is not None and sender_owner_id == robot_owner_id
+        )
 
         if is_same_owner:
             return True, "Offline: same-owner local command accepted"

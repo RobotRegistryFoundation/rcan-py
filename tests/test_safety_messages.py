@@ -233,9 +233,9 @@ class TestMakeTransparencyMessage:
         defaults.update(kwargs)
         return make_transparency_message(**defaults)
 
-    def test_type_is_18(self):
+    def test_type_is_16(self):
         msg = self._valid_msg()
-        assert msg["type"] == 18
+        assert msg["type"] == 16
 
     def test_source_and_target_set(self):
         msg = self._valid_msg()
@@ -291,6 +291,8 @@ class TestMakeTransparencyMessage:
         assert result.ok, f"validate_message rejected transparency msg: {result.issues}"
 
     def test_transparency_message_type_constant(self):
+        from rcan.message import MessageType
         from rcan.safety import TRANSPARENCY_MESSAGE_TYPE
 
-        assert TRANSPARENCY_MESSAGE_TYPE == 18
+        assert TRANSPARENCY_MESSAGE_TYPE == 16
+        assert TRANSPARENCY_MESSAGE_TYPE == MessageType.TRANSPARENCY

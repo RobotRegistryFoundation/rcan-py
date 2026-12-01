@@ -221,26 +221,30 @@ def validate_message(data: dict | str) -> ValidationResult:
 
     if isinstance(data, str):
         try:
-            data = json.loads(data)
+            parsed = json.loads(data)
         except json.JSONDecodeError as e:
             result.fail(f"Invalid JSON: {e}")
             return result
+        if not isinstance(parsed, dict):
+            result.fail("Message JSON must be an object")
+            return result
+        msg_data: dict[str, Any] = parsed
+    else:
+        msg_data = data
 
     # Detect format: OpenCastor RCANMessage vs classic wire format.
     # OpenCastor format is identified by the presence of a "type" field
     # (an integer or string MessageType enum value) without a "cmd" field.
     # Classic wire format uses "rcan" + "cmd" + "target".
-    has_type = "type" in data
-    has_cmd = "cmd" in data
-    has_source = "source" in data or "source_ruri" in data
-    has_target = "target" in data or "target_ruri" in data
+    has_type = "type" in msg_data
+    has_cmd = "cmd" in msg_data
     is_opencastor_format = has_type and not has_cmd
 
     if is_opencastor_format:
         # OpenCastor RCANMessage format — validate directly
-        source = data.get("source") or data.get("source_ruri")
-        target = data.get("target") or data.get("target_ruri")
-        msg_type = data.get("type")
+        source = msg_data.get("source") or msg_data.get("source_ruri")
+        target = msg_data.get("target") or msg_data.get("target_ruri")
+        msg_type = msg_data.get("type")
 
         if not source:
             result.fail("Missing required field: 'source' (or 'source_ruri')")
@@ -282,20 +286,20 @@ def validate_message(data: dict | str) -> ValidationResult:
     else:
         # Classic wire format: {rcan, cmd, target}
         for field_name in ("rcan", "cmd", "target"):
-            if field_name not in data:
+            if field_name not in msg_data:
                 result.fail(f"Missing required field: '{field_name}'")
 
         if result.ok:
             try:
                 from rcan.message import RCANMessage
 
-                msg = RCANMessage.from_dict(data)
+                msg = RCANMessage.from_dict(msg_data)
                 result.note(f"✅ RCAN message valid (v{msg.rcan})")
                 result.note(f"   cmd:      {msg.cmd}")
                 result.note(f"   target:   {msg.target}")
                 if msg.confidence is not None:
                     result.note(f"   confidence: {msg.confidence}")
-                if msg.is_signed:
+                if msg.is_signed and msg.signature is not None:
                     sig = msg.signature
                     result.note(
                         f"   signature: alg={sig.get('alg')}, kid={sig.get('kid')}"
