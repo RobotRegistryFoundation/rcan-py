@@ -5,8 +5,11 @@ RCAN v2.2: Ed25519 is fully deprecated. ML-DSA-65 (CRYSTALS-Dilithium) is
 the ONLY signing algorithm. All messages MUST carry a ``sig`` block with
 ``alg: "ml-dsa-65"``.
 
-Requires dilithium-py:
+Requires cryptography>=50 (OpenSSL-backed ML-DSA):
     pip install rcan[pq]
+
+Key files written by older releases hold the 4032-byte expanded secret key;
+those still sign if dilithium-py is installed (``pip install rcan[pq-legacy]``).
 
 Example:
     from rcan.signing import MLDSAKeyPair, sign_message, verify_message
@@ -38,25 +41,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rcan.crypto import (
+    ML_DSA_SEED_BYTES,
+    _mldsa_keygen,
+    _mldsa_sign,
+    _mldsa_verify,
+    _require_mldsa,  # noqa: F401  (kept for callers that import it from here)
+)
 from rcan.encoding import canonical_json
 from rcan.exceptions import RCANSignatureError
 
 # ---------------------------------------------------------------------------
 # ML-DSA-65 (FIPS 204) — the only signing algorithm
 # ---------------------------------------------------------------------------
-
-
-def _require_mldsa() -> Any:
-    """Return the ML_DSA_65 class or raise ImportError."""
-    try:
-        from dilithium_py.ml_dsa import ML_DSA_65
-
-        return ML_DSA_65
-    except ImportError as e:
-        raise ImportError(
-            "ML-DSA-65 signing requires the 'dilithium-py' package. "
-            "Install with: pip install rcan[pq]"
-        ) from e
 
 
 @dataclass
@@ -68,26 +65,27 @@ class MLDSAKeyPair:
 
     Key sizes:
         Public key:   1952 bytes
-        Private key:  4032 bytes
+        Private key:  32-byte FIPS 204 seed (legacy files: 4032-byte expanded key)
         Signature:    3309 bytes
 
     Attributes:
         key_id:      Short identifier derived from SHA-256 of the public key (8 hex chars).
         public_key:  Raw public key bytes (1952 bytes).
-        _secret_key: Raw private key bytes (4032 bytes, never logged/repr'd).
+        _secret_key: Legacy expanded private key (4032 bytes), or None.
+        _seed:       32-byte FIPS 204 seed, or None. Never logged/repr'd.
     """
 
     key_id: str
     public_key: bytes
     _secret_key: bytes | None = None
+    _seed: bytes | None = None
 
     @classmethod
     def generate(cls) -> "MLDSAKeyPair":
-        """Generate a new ML-DSA-65 key pair."""
-        ML_DSA_65 = _require_mldsa()
-        pk, sk = ML_DSA_65.keygen()
+        """Generate a new seed-based ML-DSA-65 key pair (pyca cryptography)."""
+        pk, seed = _mldsa_keygen()
         kid = hashlib.sha256(pk).hexdigest()[:8]
-        return cls(key_id=kid, public_key=pk, _secret_key=sk)
+        return cls(key_id=kid, public_key=pk, _seed=seed)
 
     @classmethod
     def from_public_bytes(cls, public_key: bytes) -> "MLDSAKeyPair":
@@ -100,16 +98,18 @@ class MLDSAKeyPair:
         Save the key pair to a binary file (mode 0600).
 
         Format: 4-byte magic ``b'MLDS'``, 2-byte pk_len (big-endian),
-        public key bytes, then private key bytes.
+        public key bytes, then private key bytes: the 32-byte seed for new
+        keys, or the 4032-byte expanded key for legacy ones.
         """
-        if self._secret_key is None:
+        private = self._seed if self._seed is not None else self._secret_key
+        if private is None:
             raise RCANSignatureError(
                 "Cannot save: public-only MLDSAKeyPair has no private key"
             )
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         pk_len = len(self.public_key).to_bytes(2, "big")
-        blob = b"MLDS" + pk_len + self.public_key + self._secret_key
+        blob = b"MLDS" + pk_len + self.public_key + private
         # Create/truncate with 0600 atomically to avoid TOCTOU world-readable window
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -143,6 +143,8 @@ class MLDSAKeyPair:
         if not sk:
             raise RCANSignatureError("Corrupt MLDSAKeyPair file (missing secret key)")
         kid = hashlib.sha256(pk).hexdigest()[:8]
+        if len(sk) == ML_DSA_SEED_BYTES:
+            return cls(key_id=kid, public_key=pk, _seed=sk)
         return cls(key_id=kid, public_key=pk, _secret_key=sk)
 
     @classmethod
@@ -153,10 +155,7 @@ class MLDSAKeyPair:
 
     def sign_bytes(self, data: bytes) -> bytes:
         """Sign raw bytes; returns ML-DSA-65 signature (~3309 bytes)."""
-        if self._secret_key is None:
-            raise RCANSignatureError("Cannot sign: private key not available")
-        ML_DSA_65 = _require_mldsa()
-        return ML_DSA_65.sign(self._secret_key, data)
+        return _mldsa_sign(self._seed, self._secret_key, data)
 
     def verify_bytes(self, data: bytes, signature: bytes) -> None:
         """
@@ -165,17 +164,11 @@ class MLDSAKeyPair:
         Raises:
             RCANSignatureError: If the signature is invalid.
         """
-        ML_DSA_65 = _require_mldsa()
-        try:
-            ok = ML_DSA_65.verify(self.public_key, data, signature)
-        except Exception as e:
-            raise RCANSignatureError(f"ML-DSA verification error: {e}") from e
-        if not ok:
-            raise RCANSignatureError("ML-DSA-65 signature verification failed")
+        _mldsa_verify(self.public_key, data, signature)
 
     @property
     def has_private_key(self) -> bool:
-        return self._secret_key is not None
+        return self._seed is not None or self._secret_key is not None
 
     def __repr__(self) -> str:
         mode = "private+public" if self.has_private_key else "public-only"

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rcan"
-version = "3.9.0"
+version = "3.10.0"
 description = "Official Python SDK for the RCAN robot communication protocol"
 readme = "README.md"
 license = {text = "MIT"}
@@ -30,11 +30,16 @@ dependencies = []
 [project.optional-dependencies]
 http = ["httpx>=0.27"]
 crypto = ["cryptography>=42.0"]
-pq = ["dilithium-py>=1.0"]
+# ML-DSA-65 (FIPS 204) through OpenSSL, via pyca cryptography
+pq = ["cryptography>=50"]
+# Only for signing with legacy 4032-byte expanded ML-DSA keys (pure-Python
+# reference code, not hardened against side channels). Rotate those keys.
+pq-legacy = ["cryptography>=50", "dilithium-py>=1.0"]
 # from_manifest — read ROBOT.md frontmatter and return RCAN identity fields
 manifest = ["pyyaml>=6.0"]
-all = ["httpx>=0.27", "cryptography>=42.0", "dilithium-py>=1.0", "pyyaml>=6.0"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27", "cryptography>=42.0", "dilithium-py>=1.0", "pyyaml>=6.0"]
+all = ["httpx>=0.27", "cryptography>=50", "pyyaml>=6.0"]
+# dilithium-py stays in dev so the interop and legacy-key tests run.
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27", "cryptography>=50", "dilithium-py>=1.0", "pyyaml>=6.0"]
 
 [project.urls]
 Homepage = "https://rcan.dev"

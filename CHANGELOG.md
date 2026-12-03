@@ -1,5 +1,46 @@
 ## [Unreleased]
 
+## [3.10.0] - 2026-12-02
+
+ML-DSA-65 now runs on pyca `cryptography>=50` (OpenSSL) instead of
+dilithium-py, which is pure-Python reference code not built to resist side
+channels. No wire format changes: signatures are still FIPS 204 ML-DSA-65,
+pure mode, empty context, and verify under either library in both directions.
+
+### Changed
+
+- `rcan[pq]` now installs `cryptography>=50`. dilithium-py moved to the new
+  `rcan[pq-legacy]` extra and out of `rcan[all]`.
+- `generate_ml_dsa_keypair()` and `rcan.signing.MLDSAKeyPair.generate()` create
+  seed-based keys: the private half is the 32-byte FIPS 204 seed (`_seed`), and
+  `_secret_key` is `None`. Code that read `kp._secret_key` to write a key file
+  must switch to `kp.to_json_dict()` (or `kp.seed`).
+- `sign_ml_dsa`, `sign_hybrid`, `sign_body`, `sign_message_v1` and friends sign
+  through pyca when the key has a seed. Keys that hold only a legacy 4032-byte
+  expanded secret still sign through dilithium-py if it is installed; without it
+  they raise `ImportError` telling you to install `rcan[pq-legacy]` or rotate.
+- `verify_ml_dsa` verifies through pyca, falling back to dilithium-py only when
+  the installed `cryptography` has no ML-DSA support.
+- `MLDSAKeyPair.save()` writes the 32-byte seed for new keys; `load()` reads
+  both seed and legacy expanded files.
+
+### Added
+
+- `MlDsaKeyPair.from_seed()`, `.seed`, `.is_legacy`, `.to_json_dict()` and
+  `.from_json_dict()`. The JSON helpers read and write the `ml_dsa` object of a
+  key file (`{"pub", "seed"}`, base64), accept the legacy `{"pub", "sec"}`
+  shape, and check that a seed derives the stated public key.
+- `ML_DSA_SEED_BYTES` (32).
+- `sign_pqc_hybrid_v1` / `verify_pqc_hybrid_v1` and `PQC_HYBRID_V1`: the
+  combined `pqc-hybrid-v1.<ed25519>.<ml_dsa>` string from rcan-spec
+  `docs/crypto/pqc-profile.md`, for existing detached-signature slots. Both
+  halves are required; a string with the ML-DSA half stripped is rejected.
+- `RobotURI.sign_hybrid` / `RobotURI.verify_sig_hybrid`: RURI `?sig=` under
+  `pqc-hybrid-v1`. The Ed25519-only `sign` / `verify_sig` are unchanged.
+- Interop tests (pyca to dilithium-py and back), key file round trips, legacy
+  key fallback, and a check that the message-signing-v1 fixture seed derives the
+  published fixture public key under pyca.
+
 ## [3.9.0] - 2026-11-29
 
 Two spec changes that landed on 2026-11-29: RFC 8785 canonical JSON (rcan-spec#224) and
