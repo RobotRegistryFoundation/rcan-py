@@ -138,6 +138,9 @@ class ArtifactVerificationResult:
     kid: str
     ok: bool
     reason: str
+    # "pqc-hybrid-v1" (both halves verified), "ed25519" (legacy, classical
+    # signature only), or None when the signature did not verify.
+    profile: str | None = None
 
 
 @dataclass
@@ -145,6 +148,20 @@ class BundleVerificationResult:
     bundle_signature_ok: bool
     artifact_results: list[ArtifactVerificationResult]
     all_ok: bool
+    bundle_reason: str = ""
+    bundle_profile: str | None = None
+
+    @property
+    def classical_only(self) -> bool:
+        """True if any signature that verified is Ed25519 only (no ML-DSA-65)."""
+        profiles = [self.bundle_profile] if self.bundle_signature_ok else []
+        profiles += [r.profile for r in self.artifact_results if r.ok]
+        return LEGACY_PROFILE in profiles
+
+
+HYBRID_PROFILE = "pqc-hybrid-v1"
+LEGACY_PROFILE = "ed25519"
+_ML_DSA_ALG = "ML-DSA-65"
 
 
 def verify_bundle(
@@ -152,11 +169,39 @@ def verify_bundle(
     *,
     mode: VerifyMode,
     kid_to_pem: KidResolver,
+    kid_to_ml_dsa: KidResolver | None = None,
+    require_pq: bool = False,
 ) -> BundleVerificationResult:
-    """Verify a bundle. ``kid_to_pem`` resolves a kid to its PEM public key.
+    """Verify a bundle and, in STRICT mode, every inner artifact.
 
-    Accepts either a dict ``{kid: pem_bytes}`` or a callable
-    ``(kid) -> pem_bytes | None``. Requires the ``[crypto]`` extra.
+    Args:
+        bundle_json: The bundle as received.
+        mode: ``STRICT`` or ``AGGREGATOR_TRUST``.
+        kid_to_pem: Resolves a signature's ``kid`` to the signer's Ed25519
+            public key (PEM). A dict ``{kid: pem}`` or a callable
+            ``(kid) -> pem | None``.
+        kid_to_ml_dsa: Resolves a signer to its raw ML-DSA-65 public key
+            (1952 bytes), the key RRF ``/v2/keys/{pq_kid}`` or a trust store
+            holds. Same dict-or-callable shape. Looked up by the signature's
+            ``pq_kid`` when it carries one, then by ``kid``.
+        require_pq: Reject Ed25519-only (classical) signatures.
+
+    Signature rules (rcan-spec ``docs/crypto/pqc-profile.md``, pqc-hybrid-v1):
+
+    - A signature that declares hybrid (``alg`` lists ``ML-DSA-65`` or is
+      ``pqc-hybrid-v1``, or ``sig`` is the nested dict or the combined
+      ``pqc-hybrid-v1.<ed25519>.<ml_dsa>`` string) verifies only if both
+      halves verify against keys on record. If the ML-DSA-65 key cannot be
+      resolved it fails; it never falls back to Ed25519 alone.
+    - An Ed25519-only signature fails if ``kid_to_ml_dsa`` has an ML-DSA-65
+      key for that signer (a stripped hybrid signature), or if
+      ``require_pq`` is set. Otherwise it verifies with profile
+      ``"ed25519"``: classical signature only.
+
+    Without ``kid_to_ml_dsa`` no hybrid signature can verify, and the
+    downgrade check above has no keys to check against: pass it.
+
+    Requires the ``[crypto]`` extra, plus ``[pq]`` to check ML-DSA-65 halves.
     """
     data = json.loads(bundle_json)
     bundle_sig = data.get("bundle_signature")
@@ -165,45 +210,140 @@ def verify_bundle(
             bundle_signature_ok=False,
             artifact_results=[],
             all_ok=False,
+            bundle_reason="bundle has no bundle_signature",
         )
 
-    bundle_ok = _verify_signature(
+    bundle_check = _verify_signature(
         canonical_json(data, exclude="bundle_signature"),
         bundle_sig,
         kid_to_pem,
+        kid_to_ml_dsa,
+        require_pq,
     )
 
     artifact_results: list[ArtifactVerificationResult] = []
     if mode == VerifyMode.STRICT:
         for art in data.get("artifacts", []):
             sig = art.get("artifact_signature")
-            ok = _verify_signature(
+            check = _verify_signature(
                 canonical_json(art, exclude="artifact_signature"),
                 sig,
                 kid_to_pem,
+                kid_to_ml_dsa,
+                require_pq,
             )
             artifact_results.append(
                 ArtifactVerificationResult(
                     artifact_type=art.get("artifact_type", "(unknown)"),
-                    kid=sig["kid"] if sig else "(none)",
-                    ok=ok,
-                    reason="ok" if ok else "signature did not verify",
+                    kid=sig.get("kid", "(none)") if isinstance(sig, dict) else "(none)",
+                    ok=check.ok,
+                    reason=check.reason,
+                    profile=check.profile,
                 )
             )
 
-    all_ok = bundle_ok and all(r.ok for r in artifact_results)
+    all_ok = bundle_check.ok and all(r.ok for r in artifact_results)
     return BundleVerificationResult(
-        bundle_signature_ok=bundle_ok,
+        bundle_signature_ok=bundle_check.ok,
         artifact_results=artifact_results,
         all_ok=all_ok,
+        bundle_reason=bundle_check.reason,
+        bundle_profile=bundle_check.profile,
     )
 
 
+@dataclass
+class _SigCheck:
+    ok: bool
+    reason: str
+    profile: str | None = None
+
+
+def _fail(reason: str) -> _SigCheck:
+    return _SigCheck(ok=False, reason=reason)
+
+
+def _resolve(resolver: KidResolver | None, key: str) -> bytes | None:
+    if resolver is None:
+        return None
+    if isinstance(resolver, dict):
+        return resolver.get(key)
+    try:
+        return resolver(key)
+    except KeyError:
+        return None
+
+
+def _resolve_ml_dsa(
+    sig_obj: dict, kid: str, kid_to_ml_dsa: KidResolver | None
+) -> bytes | None:
+    pq_kid = sig_obj.get("pq_kid")
+    if isinstance(pq_kid, str) and pq_kid:
+        key = _resolve(kid_to_ml_dsa, pq_kid)
+        if key:
+            return key
+    return _resolve(kid_to_ml_dsa, kid) or None
+
+
+def _declares_hybrid(alg: Any, sig_value: Any) -> bool:
+    if isinstance(alg, list) and _ML_DSA_ALG in alg:
+        return True
+    if alg == HYBRID_PROFILE:
+        return True
+    if isinstance(sig_value, dict):
+        return True
+    return isinstance(sig_value, str) and sig_value.startswith(HYBRID_PROFILE + ".")
+
+
+def _b64url_decode(s: str) -> bytes:
+    import base64
+
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _hybrid_halves(sig_value: Any) -> tuple[bytes, bytes, bytes | None] | str:
+    """Return (ed25519_sig, ml_dsa_sig, embedded_ed25519_pub), or a failure reason."""
+    import base64
+    import binascii
+
+    try:
+        if isinstance(sig_value, dict):
+            ed = sig_value.get("ed25519")
+            ml = sig_value.get("ml_dsa")
+            pub = sig_value.get("ed25519_pub")
+            if not isinstance(ed, str) or not ed:
+                return "hybrid signature is missing its Ed25519 half"
+            if not isinstance(ml, str) or not ml:
+                return "hybrid signature is missing its ML-DSA-65 half"
+            if pub is not None and not isinstance(pub, str):
+                return "hybrid signature has a malformed ed25519_pub"
+            return (
+                base64.b64decode(ed),
+                base64.b64decode(ml),
+                base64.b64decode(pub) if pub else None,
+            )
+        if isinstance(sig_value, str) and sig_value.startswith(HYBRID_PROFILE + "."):
+            parts = sig_value.split(".")
+            if len(parts) != 3 or not parts[1]:
+                return "malformed pqc-hybrid-v1 signature string"
+            if not parts[2]:
+                return "hybrid signature is missing its ML-DSA-65 half"
+            return _b64url_decode(parts[1]), _b64url_decode(parts[2]), None
+    except (binascii.Error, ValueError, TypeError):
+        return "hybrid signature is not valid base64"
+    return "signature declares ML-DSA-65 but is missing its ML-DSA-65 half"
+
+
 def _verify_signature(
-    message: bytes, sig_obj: dict | None, kid_to_pem: KidResolver
-) -> bool:
+    message: bytes,
+    sig_obj: dict | None,
+    kid_to_pem: KidResolver,
+    kid_to_ml_dsa: KidResolver | None = None,
+    require_pq: bool = False,
+) -> _SigCheck:
     try:
         import base64
+        import binascii
 
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import serialization
@@ -214,38 +354,87 @@ def _verify_signature(
             "pip install rcan[crypto]"
         ) from exc
 
-    if sig_obj is None:
-        return False
+    if not isinstance(sig_obj, dict):
+        return _fail("no signature")
     kid = sig_obj.get("kid")
-    if kid is None:
-        return False
-    if isinstance(kid_to_pem, dict):
-        pem = kid_to_pem.get(kid)
-    else:
-        pem = kid_to_pem(kid)
+    if not isinstance(kid, str) or not kid:
+        return _fail("signature has no kid")
+    pem = _resolve(kid_to_pem, kid)
     if pem is None:
-        return False
+        return _fail(f"no Ed25519 public key on record for kid {kid!r}")
     try:
         pub = serialization.load_pem_public_key(pem)
-    except ValueError:
-        return False
+    except (ValueError, TypeError):
+        return _fail(f"Ed25519 key on record for kid {kid!r} is not a valid PEM key")
     if not isinstance(pub, Ed25519PublicKey):
-        return False
+        return _fail(f"key on record for kid {kid!r} is not an Ed25519 key")
+
+    alg = sig_obj.get("alg")
+    sig_value = sig_obj.get("sig")
+
+    if not _declares_hybrid(alg, sig_value):
+        # Ed25519-only (legacy v1.0 shape).
+        if require_pq:
+            return _fail(
+                "classical signature only (Ed25519), rejected because require_pq is set"
+            )
+        if _resolve_ml_dsa(sig_obj, kid, kid_to_ml_dsa) is not None:
+            return _fail(
+                f"Ed25519-only signature, but signer {kid!r} has an ML-DSA-65 key "
+                "on record: possible downgrade (stripped ML-DSA-65 half)"
+            )
+        if not isinstance(sig_value, str) or not sig_value:
+            return _fail("signature has no sig value")
+        try:
+            pub.verify(base64.b64decode(sig_value), message)
+        except (InvalidSignature, ValueError, TypeError, binascii.Error):
+            return _fail("Ed25519 signature did not verify")
+        return _SigCheck(
+            ok=True,
+            reason="ok: classical signature only (Ed25519)",
+            profile=LEGACY_PROFILE,
+        )
+
+    # pqc-hybrid-v1: both halves REQUIRED, against keys on record.
+    halves = _hybrid_halves(sig_value)
+    if isinstance(halves, str):
+        return _fail(halves)
+    ed_sig, ml_sig, embedded_pub = halves
+
+    if embedded_pub is not None:
+        on_record = pub.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        if embedded_pub != on_record:
+            return _fail(
+                f"ed25519_pub in the signature does not match the key on record "
+                f"for kid {kid!r}"
+            )
+
+    ml_pub = _resolve_ml_dsa(sig_obj, kid, kid_to_ml_dsa)
+    if ml_pub is None:
+        return _fail(
+            f"no ML-DSA-65 public key on record for signer {kid!r}; a hybrid "
+            "signature verifies only with both keys (pass kid_to_ml_dsa)"
+        )
+    pq_kid = sig_obj.get("pq_kid")
+    if pq_kid is not None and pq_kid != hashlib.sha256(ml_pub).hexdigest()[:8]:
+        return _fail("pq_kid does not match the ML-DSA-65 key on record")
+
     try:
-        sig_value = sig_obj["sig"]
-        if isinstance(sig_value, dict):
-            # Hybrid signature shape (Ed25519 + ML-DSA-65) emitted by the
-            # opencastor-ops aggregator: {"ed25519": b64, "ml_dsa": b64,
-            # "ed25519_pub": b64}. Verify the Ed25519 portion here; full
-            # post-quantum verification of the ml_dsa half is the job of
-            # rcan.hybrid.verify_body when the caller wants both layers.
-            sig_value = sig_value.get("ed25519")
-            if not sig_value:
-                return False
-        pub.verify(base64.b64decode(sig_value), message)
-    except (InvalidSignature, KeyError, ValueError, TypeError):
-        return False
-    return True
+        pub.verify(ed_sig, message)
+    except InvalidSignature:
+        return _fail("Ed25519 half did not verify")
+
+    from rcan.crypto import verify_ml_dsa
+    from rcan.exceptions import RCANSignatureError
+
+    try:
+        verify_ml_dsa(ml_pub, message, ml_sig)
+    except RCANSignatureError:
+        return _fail("ML-DSA-65 half did not verify")
+    return _SigCheck(ok=True, reason="ok", profile=HYBRID_PROFILE)
 
 
 def hash_robot_md(content: bytes) -> str:

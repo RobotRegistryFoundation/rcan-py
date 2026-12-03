@@ -154,8 +154,13 @@ def test_verify_bundle_kid_resolver_callable():
     assert result.bundle_signature_ok is True
 
 
-def test_verify_bundle_handles_hybrid_bundle_signature():
-    """Aggregator-emitted bundles use a nested sig dict (Ed25519 + ML-DSA-65)."""
+def test_verify_bundle_rejects_hybrid_bundle_signature_with_fake_ml_dsa():
+    """Aggregator-emitted bundles use a nested sig dict (Ed25519 + ML-DSA-65).
+
+    This test used to assert True: only the Ed25519 half was checked, so the
+    placeholder ML-DSA half passed. pqc-hybrid-v1 requires both halves; valid
+    hybrid coverage lives in test_audit_bundle_pq.py.
+    """
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     priv = Ed25519PrivateKey.generate()
@@ -167,12 +172,14 @@ def test_verify_bundle_handles_hybrid_bundle_signature():
         mode=VerifyMode.AGGREGATOR_TRUST,
         kid_to_pem={"hybrid-bundle-kid": pubkey_pem},
     )
-    assert result.bundle_signature_ok is True
-    assert result.all_ok is True
+    assert result.bundle_signature_ok is False
+    assert result.all_ok is False
+    assert "ML-DSA-65" in result.bundle_reason
 
 
-def test_verify_bundle_handles_hybrid_artifact_signature_strict():
-    """STRICT mode also handles inner artifacts whose sig is the hybrid shape."""
+def test_verify_bundle_strict_rejects_hybrid_artifact_with_fake_ml_dsa():
+    """STRICT mode checks both halves of a hybrid inner artifact signature too
+    (this test used to assert the placeholder ML-DSA half passed)."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     bundle_priv = Ed25519PrivateKey.generate()
@@ -188,10 +195,11 @@ def test_verify_bundle_handles_hybrid_artifact_signature_strict():
         "hybrid-art-kid": _pubkey_pem(artifact_priv),
     }
     result = verify_bundle(bundle_json, mode=VerifyMode.STRICT, kid_to_pem=kid_to_pem)
-    assert result.bundle_signature_ok is True
+    assert result.bundle_signature_ok is False
     assert len(result.artifact_results) == 1
-    assert result.artifact_results[0].ok is True
-    assert result.all_ok is True
+    assert result.artifact_results[0].ok is False
+    assert "ML-DSA-65" in result.artifact_results[0].reason
+    assert result.all_ok is False
 
 
 def test_verify_bundle_rejects_hybrid_sig_missing_ed25519():
