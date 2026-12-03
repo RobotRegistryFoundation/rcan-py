@@ -14,6 +14,7 @@ from rcan.crypto import (
     ML_DSA_PK_BYTES,
     ML_DSA_SIG_BYTES,
     ML_DSA_SK_BYTES,
+    ML_DSA_SEED_BYTES,
     HybridSignature,
     MlDsaKeyPair,
     decode_public_key_jwk,
@@ -56,8 +57,10 @@ def ed25519_keys():
 class TestMlDsaKeyPair:
     def test_generate_sizes(self, kp):
         assert len(kp.public_key_bytes) == ML_DSA_PK_BYTES
-        assert kp._secret_key is not None
-        assert len(kp._secret_key) == ML_DSA_SK_BYTES
+        # New keys hold the 32-byte FIPS 204 seed, not the expanded key.
+        assert kp._seed is not None
+        assert len(kp._seed) == ML_DSA_SEED_BYTES
+        assert kp._secret_key is None
         assert len(kp.key_id) == 8
 
     def test_has_private_key_true(self, kp):

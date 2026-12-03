@@ -220,7 +220,7 @@ class RobotURI:
 
         Raises:
             RCANSignatureError: If *keypair* has no private key.
-            ImportError:        If dilithium-py is not installed.
+            ImportError:        If cryptography>=50 is not installed.
         """
         import base64
 
@@ -243,7 +243,7 @@ class RobotURI:
 
         Raises:
             RCANAddressError: If the signature is invalid.
-            ImportError:      If dilithium-py is not installed.
+            ImportError:      If cryptography>=50 is not installed.
         """
         import base64
 
@@ -261,6 +261,50 @@ class RobotURI:
                     f"RURI_PQC_SIGNATURE_INVALID for {self!r}"
                 ) from exc
             raise
+
+    def sign_hybrid(
+        self, keypair: "MlDsaKeyPair", ed25519_private_key_bytes: bytes
+    ) -> str:
+        """Return a RURI signed under profile ``pqc-hybrid-v1``.
+
+        ``?sig=pqc-hybrid-v1.<ed25519>.<ml_dsa>`` (rcan-spec
+        ``docs/crypto/pqc-profile.md``): Ed25519 and ML-DSA-65 over the same
+        path bytes as :meth:`sign`. Verifiers must check both halves.
+
+        Args:
+            keypair: :class:`~rcan.crypto.MlDsaKeyPair` with private key.
+            ed25519_private_key_bytes: 32-byte Ed25519 private key seed.
+        """
+        from rcan.crypto import sign_pqc_hybrid_v1
+
+        sig = sign_pqc_hybrid_v1(keypair, ed25519_private_key_bytes, self.path.encode())
+        return f"{self}?sig={sig}"
+
+    def verify_sig_hybrid(
+        self,
+        sig: str,
+        ml_dsa_public_key_bytes: bytes,
+        ed25519_public_key_bytes: bytes,
+    ) -> bool:
+        """Verify a ``pqc-hybrid-v1`` RURI signature (both halves required).
+
+        Returns:
+            True if both halves verify.
+
+        Raises:
+            RCANAddressError: If the signature is malformed, missing a half,
+                              or either half fails.
+        """
+        from rcan.crypto import verify_pqc_hybrid_v1
+        from rcan.exceptions import RCANSignatureError
+
+        try:
+            verify_pqc_hybrid_v1(
+                sig, ml_dsa_public_key_bytes, ed25519_public_key_bytes, self.path.encode()
+            )
+        except RCANSignatureError as exc:
+            raise RCANAddressError(f"RURI_SIGNATURE_INVALID for {self!r}") from exc
+        return True
 
     @classmethod
     def parse_signed(cls, uri: str) -> tuple["RobotURI", str | None]:
