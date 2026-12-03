@@ -157,6 +157,7 @@ def test_verify_bundle_kid_resolver_callable():
 def test_verify_bundle_handles_hybrid_bundle_signature():
     """Aggregator-emitted hybrid bundles verify BOTH Ed25519 and ML-DSA-65."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     from rcan.crypto import generate_ml_dsa_keypair
 
     priv = Ed25519PrivateKey.generate()
@@ -172,8 +173,9 @@ def test_verify_bundle_handles_hybrid_bundle_signature():
     )
     assert result.bundle_signature_ok is True
     assert result.all_ok is True
+    assert result.bundle_profile == "pqc-hybrid-v1"
 
-    # Without kid_to_pq_pub, hybrid verification MUST fail closed (v3.2 profile freeze)
+    # Without kid_to_ml_dsa / kid_to_pq_pub, hybrid verification MUST fail closed
     fail_no_pq = verify_bundle(
         bundle_json,
         mode=VerifyMode.AGGREGATOR_TRUST,
@@ -181,11 +183,13 @@ def test_verify_bundle_handles_hybrid_bundle_signature():
     )
     assert fail_no_pq.bundle_signature_ok is False
     assert fail_no_pq.all_ok is False
+    assert "ML-DSA-65" in fail_no_pq.bundle_reason
 
 
 def test_verify_bundle_handles_hybrid_artifact_signature_strict():
     """STRICT mode verifies BOTH Ed25519 and ML-DSA-65 on inner hybrid artifacts."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
     from rcan.crypto import generate_ml_dsa_keypair
 
     bundle_priv = Ed25519PrivateKey.generate()
@@ -219,9 +223,19 @@ def test_verify_bundle_handles_hybrid_artifact_signature_strict():
     assert result.artifact_results[0].ok is True
     assert result.all_ok is True
 
+    # Missing ML-DSA keys must fail closed on both bundle and inner artifact
+    no_pq = verify_bundle(bundle_json, mode=VerifyMode.STRICT, kid_to_pem=kid_to_pem)
+    assert no_pq.bundle_signature_ok is False
+    assert len(no_pq.artifact_results) == 1
+    assert no_pq.artifact_results[0].ok is False
+    assert "ML-DSA-65" in no_pq.artifact_results[0].reason
+    assert no_pq.all_ok is False
+
     # Tampered ml_dsa signature must fail even when Ed25519 half is valid
     bundle_dict = json.loads(bundle_json)
-    bundle_dict["bundle_signature"]["sig"]["ml_dsa"] = base64.b64encode(b"fake").decode()
+    bundle_dict["bundle_signature"]["sig"]["ml_dsa"] = base64.b64encode(
+        b"fake"
+    ).decode()
     bad_pq = verify_bundle(
         json.dumps(bundle_dict),
         mode=VerifyMode.STRICT,
@@ -313,6 +327,7 @@ def _build_signed_artifact(priv, *, kid: str) -> Artifact:
 def _build_signed_bundle_hybrid(priv, pq_kp, *, kid: str, artifacts=None) -> str:
     """Build a bundle whose bundle_signature.sig is the nested hybrid shape."""
     from cryptography.hazmat.primitives import serialization
+
     from rcan.crypto import sign_ml_dsa
 
     bundle = AuditBundle.new(
