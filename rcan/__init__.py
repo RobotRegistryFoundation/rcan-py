@@ -282,7 +282,7 @@ from rcan.types import RCANAgentConfig, RCANConfig, RCANMessageEnvelope, RCANMet
 from rcan.version import SPEC_VERSION, SUPPORTED_FEATURES
 from rcan.watermark import compute_watermark_token, verify_token_format, verify_via_api
 
-__version__ = "3.9.0"
+__version__ = "3.10.0"
 __spec_version__ = "3.2"
 
 __all__ = [
@@ -515,7 +515,7 @@ __all__ = [
     "IdentityError",
     # Sub-modules (imported explicitly)
     # rcan.registry — RegistryClient (requires rcan[http])
-    # rcan.signing  — KeyPair, MLDSAKeyPair, sign_message, verify_message (requires rcan[crypto]; dilithium-py for ML-DSA)
+    # rcan.signing  — KeyPair, MLDSAKeyPair, sign_message, verify_message (requires rcan[crypto]; rcan[pq] for ML-DSA)
     # rcan.audit    — AuditChain
     # v2.2 — PQC crypto primitives (issue #47)
     "MlDsaKeyPair",

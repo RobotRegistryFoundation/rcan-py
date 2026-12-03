@@ -436,7 +436,7 @@ def sign_m2m_pqc(
 
     Raises:
         RCANSignatureError: If *keypair* has no private key.
-        ImportError:        If dilithium-py is not installed.
+        ImportError:        If cryptography>=50 is not installed.
     """
     from rcan.crypto import MlDsaKeyPair, sign_ml_dsa  # noqa: F401
 
@@ -467,7 +467,7 @@ def verify_m2m_pqc(
 
     Raises:
         M2MAuthError: If the signature is missing or invalid.
-        ImportError:  If dilithium-py is not installed.
+        ImportError:  If cryptography>=50 is not installed.
     """
     from rcan.crypto import verify_ml_dsa
 
