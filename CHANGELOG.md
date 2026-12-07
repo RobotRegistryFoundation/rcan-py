@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Security
+
+- `rcan.audit_bundle.verify_bundle` now checks both halves of a hybrid
+  (Ed25519 + ML-DSA-65) signature, as pqc-hybrid-v1 requires (rcan-spec
+  `docs/crypto/pqc-profile.md`). It used to check only the Ed25519 half, so a
+  bundle or artifact with a garbage `ml_dsa` half verified.
+
+### Added
+
+- `verify_bundle(..., kid_to_ml_dsa=..., require_pq=False)`. `kid_to_ml_dsa`
+  resolves the signer's raw ML-DSA-65 public key, as a dict or a callable,
+  looked up by the signature's `pq_kid` if it has one, then by `kid`. If the
+  signature carries `pq_kid`, it must match the resolved key. Accepts the
+  nested `sig: {ed25519, ml_dsa, ed25519_pub}` shape and the combined
+  `pqc-hybrid-v1.<ed25519>.<ml_dsa>` string.
+- `BundleVerificationResult.bundle_reason`, `.bundle_profile` and
+  `.classical_only`; `ArtifactVerificationResult.profile`. Profile is
+  `"pqc-hybrid-v1"` or `"ed25519"`.
+
+### Changed
+
+- A signature that declares hybrid fails if the signer's ML-DSA-65 key cannot
+  be resolved. It no longer falls back to Ed25519 alone.
+- An Ed25519-only signature fails if `kid_to_ml_dsa` has an ML-DSA-65 key for
+  that signer (a stripped hybrid signature), or if `require_pq=True`.
+  Otherwise it still verifies, with reason `ok: classical signature only
+  (Ed25519)` and profile `"ed25519"`.
+- A hybrid `sig.ed25519_pub`, when present, must equal the Ed25519 key on
+  record for the kid.
+- Callers that verify hybrid bundles with only `kid_to_pem` now get
+  `bundle_signature_ok=False` and must pass `kid_to_ml_dsa`. Callers that
+  verify Ed25519-only bundles need no change.
+
 ## [3.10.0] - 2026-12-02
 
 ML-DSA-65 now runs on pyca `cryptography>=50` (OpenSSL) instead of
