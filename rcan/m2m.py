@@ -24,7 +24,10 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from rcan.crypto import MlDsaKeyPair
 
 log = logging.getLogger(__name__)
 

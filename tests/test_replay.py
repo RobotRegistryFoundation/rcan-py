@@ -77,6 +77,34 @@ class TestReplayCacheBasics:
         )
         assert allowed is False
 
+    def test_iso8601_timestamp_accepted(self):
+        """Regression: ISO-8601 timestamps must be parsed (parity with rcan-ts)."""
+        from datetime import datetime, timezone
+
+        cache = ReplayCache(window_s=30)
+        iso_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        allowed, reason = cache.check_and_record(msg_id="iso-1", timestamp=iso_now)
+        assert allowed is True, reason
+
+    def test_safety_message_does_not_evict_normal_10_to_30s_entries(self, monkeypatch):
+        """Regression: 10s safety check must not evict non-safety entries aged 10-30s."""
+        t_mono = 1000.0
+        monkeypatch.setattr(time, "monotonic", lambda: t_mono)
+        cache = ReplayCache(window_s=30)
+        now = time.time()
+        ok1, _ = cache.check_and_record(msg_id="normal-1", timestamp=now, is_safety=False)
+        assert ok1 is True
+
+        # Advance 15 seconds (>10s safety window, <30s normal window)
+        t_mono = 1015.0
+        ok_safety, _ = cache.check_and_record(msg_id="safety-1", timestamp=now, is_safety=True)
+        assert ok_safety is True
+
+        # Replaying normal-1 at t+15s must STILL be rejected!
+        ok_replay, reason = cache.check_and_record(msg_id="normal-1", timestamp=now, is_safety=False)
+        assert ok_replay is False
+        assert "Duplicate" in reason
+
 
 # ---------------------------------------------------------------------------
 # Safety message window

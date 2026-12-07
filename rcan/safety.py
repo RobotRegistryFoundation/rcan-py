@@ -27,6 +27,8 @@ import time
 import uuid
 from typing import Any
 
+from rcan.version import SPEC_VERSION
+
 __all__ = [
     "SAFETY_MESSAGE_TYPE",
     "VALID_SAFETY_EVENTS",
@@ -42,8 +44,8 @@ __all__ = [
 # RCAN MessageType 6 — SAFETY
 SAFETY_MESSAGE_TYPE = 6
 
-# RCAN MessageType 18 — TRANSPARENCY (EU AI Act Art. 13)
-TRANSPARENCY_MESSAGE_TYPE = 18
+# RCAN MessageType 16 — TRANSPARENCY (EU AI Act Art. 13, matches MessageType.TRANSPARENCY)
+TRANSPARENCY_MESSAGE_TYPE = 16
 
 # Valid safety_event values per RCAN §6
 VALID_SAFETY_EVENTS = frozenset({"ESTOP", "STOP", "RESUME"})
@@ -182,11 +184,11 @@ def validate_safety_message(msg: dict[str, Any]) -> list[str]:
     elif len(reason) == 0:
         errors.append("reason must not be empty")
 
-    # timestamp_ms must be a positive integer
+    # timestamp_ms must be a positive integer (excluding bool)
     ts = msg.get("timestamp_ms")
     if ts is None:
         errors.append("timestamp_ms is required")
-    elif not isinstance(ts, int):
+    elif isinstance(ts, bool) or not isinstance(ts, int):
         errors.append("timestamp_ms must be an integer")
     elif ts <= 0:
         errors.append("timestamp_ms must be a positive integer")
@@ -207,7 +209,7 @@ def make_transparency_message(
     model_family: str = "unknown",
     limitations: list[str] | None = None,
     contact: str = "",
-    rcan_version: str = "1.4",
+    rcan_version: str = SPEC_VERSION,
     p66_conformance_pct: float = 0.0,
     audit_enabled: bool = True,
 ) -> dict[str, Any]:

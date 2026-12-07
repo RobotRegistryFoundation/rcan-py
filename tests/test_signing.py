@@ -86,6 +86,31 @@ def test_verify_message_tampered_payload():
         verify_message(msg, [pub])
 
 
+def test_verify_message_tampered_envelope_fields_rejected():
+    """Regression: tampering with scope, loa, or sender must invalidate signature."""
+    kp = MLDSAKeyPair.generate()
+    pub = MLDSAKeyPair.from_public_bytes(kp.public_key)
+    msg = RCANMessage(
+        cmd="move_forward",
+        target=URI,
+        params={"distance_m": 1.0},
+        scope="chat",
+        sender="rcan://rcan.dev/acme/op/v1/alice",
+        loa=2,
+    )
+    sign_message(msg, kp)
+    verify_message(msg, [pub])
+
+    msg.scope = "control"
+    with pytest.raises(RCANSignatureError):
+        verify_message(msg, [pub])
+
+    msg.scope = "chat"
+    msg.loa = 6
+    with pytest.raises(RCANSignatureError):
+        verify_message(msg, [pub])
+
+
 def test_verify_unsigned_message():
     msg = make_msg()
     with pytest.raises(RCANSignatureError, match="unsigned"):

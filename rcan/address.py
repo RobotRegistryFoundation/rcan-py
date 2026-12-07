@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from rcan.exceptions import RCANAddressError
+
+if TYPE_CHECKING:
+    from rcan.crypto import MlDsaKeyPair
 
 # Allowed characters in URI path segments
 _SEGMENT_RE = re.compile(r"^[a-zA-Z0-9._\-]+$")

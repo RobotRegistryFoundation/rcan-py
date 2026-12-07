@@ -152,11 +152,19 @@ def verify_bundle(
     *,
     mode: VerifyMode,
     kid_to_pem: KidResolver,
+    kid_to_pq_pub: KidResolver | None = None,
 ) -> BundleVerificationResult:
-    """Verify a bundle. ``kid_to_pem`` resolves a kid to its PEM public key.
+    """Verify a bundle.
 
-    Accepts either a dict ``{kid: pem_bytes}`` or a callable
-    ``(kid) -> pem_bytes | None``. Requires the ``[crypto]`` extra.
+    ``kid_to_pem`` resolves a kid to its Ed25519 PEM public key.
+    ``kid_to_pq_pub`` resolves a kid to its raw ML-DSA-65 public key bytes
+    (1952 bytes) — required whenever a signature declares ``ML-DSA-65`` /
+    hybrid signing per RCAN v3.2 profile freeze (fail closed if absent or
+    invalid).
+
+    Accepts either a dict ``{kid: key_bytes}`` or a callable
+    ``(kid) -> key_bytes | None``. Requires the ``[crypto]`` extra (and
+    ``[pq]`` for hybrid ML-DSA-65 verification).
     """
     data = json.loads(bundle_json)
     bundle_sig = data.get("bundle_signature")
@@ -171,6 +179,7 @@ def verify_bundle(
         canonical_json(data, exclude="bundle_signature"),
         bundle_sig,
         kid_to_pem,
+        kid_to_pq_pub=kid_to_pq_pub,
     )
 
     artifact_results: list[ArtifactVerificationResult] = []
@@ -181,6 +190,7 @@ def verify_bundle(
                 canonical_json(art, exclude="artifact_signature"),
                 sig,
                 kid_to_pem,
+                kid_to_pq_pub=kid_to_pq_pub,
             )
             artifact_results.append(
                 ArtifactVerificationResult(
@@ -199,8 +209,31 @@ def verify_bundle(
     )
 
 
+def _resolve_kid(resolver: KidResolver | None, kid: str) -> bytes | None:
+    if resolver is None:
+        return None
+    if isinstance(resolver, dict):
+        return resolver.get(kid)
+    return resolver(kid)
+
+
+def _declares_mldsa(alg: Any) -> bool:
+    if isinstance(alg, str):
+        return alg.lower() in ("ml-dsa-65", "pqc-hybrid-v1", "hybrid-ed25519-ml-dsa-65")
+    if isinstance(alg, list):
+        return any(
+            isinstance(a, str) and a.lower() == "ml-dsa-65"
+            for a in alg
+        )
+    return False
+
+
 def _verify_signature(
-    message: bytes, sig_obj: dict | None, kid_to_pem: KidResolver
+    message: bytes,
+    sig_obj: dict | None,
+    kid_to_pem: KidResolver,
+    *,
+    kid_to_pq_pub: KidResolver | None = None,
 ) -> bool:
     try:
         import base64
@@ -214,15 +247,12 @@ def _verify_signature(
             "pip install rcan[crypto]"
         ) from exc
 
-    if sig_obj is None:
+    if sig_obj is None or not isinstance(sig_obj, dict):
         return False
     kid = sig_obj.get("kid")
-    if kid is None:
+    if not isinstance(kid, str) or not kid:
         return False
-    if isinstance(kid_to_pem, dict):
-        pem = kid_to_pem.get(kid)
-    else:
-        pem = kid_to_pem(kid)
+    pem = _resolve_kid(kid_to_pem, kid)
     if pem is None:
         return False
     try:
@@ -231,18 +261,44 @@ def _verify_signature(
         return False
     if not isinstance(pub, Ed25519PublicKey):
         return False
+
+    alg = sig_obj.get("alg")
+    sig_value = sig_obj.get("sig")
+    if sig_value is None:
+        return False
+
+    is_hybrid = isinstance(sig_value, dict) or _declares_mldsa(alg)
     try:
-        sig_value = sig_obj["sig"]
-        if isinstance(sig_value, dict):
-            # Hybrid signature shape (Ed25519 + ML-DSA-65) emitted by the
-            # opencastor-ops aggregator: {"ed25519": b64, "ml_dsa": b64,
-            # "ed25519_pub": b64}. Verify the Ed25519 portion here; full
-            # post-quantum verification of the ml_dsa half is the job of
-            # rcan.hybrid.verify_body when the caller wants both layers.
-            sig_value = sig_value.get("ed25519")
-            if not sig_value:
+        if is_hybrid:
+            if not isinstance(sig_value, dict):
                 return False
-        pub.verify(base64.b64decode(sig_value), message)
+            ed_sig_b64 = sig_value.get("ed25519")
+            ml_sig_b64 = sig_value.get("ml_dsa")
+            if not isinstance(ed_sig_b64, str) or not ed_sig_b64:
+                return False
+            if not isinstance(ml_sig_b64, str) or not ml_sig_b64:
+                return False
+            # Verify Ed25519 half
+            pub.verify(base64.b64decode(ed_sig_b64, validate=True), message)
+            # Verify ML-DSA-65 half (fail closed per RCAN v3.2 profile freeze)
+            pq_pub = _resolve_kid(kid_to_pq_pub, kid)
+            if pq_pub is None:
+                return False
+            from rcan.crypto import verify_ml_dsa
+            from rcan.exceptions import RCANSignatureError
+
+            try:
+                verify_ml_dsa(pq_pub, message, base64.b64decode(ml_sig_b64, validate=True))
+            except (RCANSignatureError, ImportError):
+                return False
+            return True
+
+        # Classical Ed25519 flat signature
+        if alg is not None and isinstance(alg, str) and alg.lower() != "ed25519":
+            return False
+        if not isinstance(sig_value, str) or not sig_value:
+            return False
+        pub.verify(base64.b64decode(sig_value, validate=True), message)
     except (InvalidSignature, KeyError, ValueError, TypeError):
         return False
     return True

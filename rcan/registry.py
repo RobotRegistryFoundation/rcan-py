@@ -505,7 +505,7 @@ class RegistryPage:
     def __len__(self) -> int:
         return len(self.entries)
 
-    def __iter__(self):
+    def __iter__(self) -> Any:
         return iter(self.entries)
 
     def __repr__(self) -> str:

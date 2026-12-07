@@ -68,7 +68,7 @@ def test_from_manifest_returns_manifest_info(tmp_path):
     assert info.signing_alg == "pqc-hybrid-v1"
     assert info.robot_name == "bob"
     assert info.rcan_version == "3.0"
-    assert info.public_resolver == "https://rcan.dev/r/RRN-000000000003"
+    assert info.public_resolver == "https://robotregistryfoundation.org/r/RRN-000000000003"
 
 
 def test_from_manifest_unregistered_robot_has_none_rrn(tmp_path):

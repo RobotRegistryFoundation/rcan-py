@@ -226,5 +226,5 @@ class AuditChain:
     def __len__(self) -> int:
         return len(self._records)
 
-    def __iter__(self):
+    def __iter__(self) -> Any:
         return iter(self._records)

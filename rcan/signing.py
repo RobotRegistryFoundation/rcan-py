@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rcan.encoding import canonical_json
 from rcan.exceptions import RCANSignatureError
 
 # ---------------------------------------------------------------------------
@@ -48,7 +49,7 @@ from rcan.exceptions import RCANSignatureError
 def _require_mldsa() -> Any:
     """Return the ML_DSA_65 class or raise ImportError."""
     try:
-        from dilithium_py.ml_dsa import ML_DSA_65  # type: ignore[import]
+        from dilithium_py.ml_dsa import ML_DSA_65
 
         return ML_DSA_65
     except ImportError as e:
@@ -108,7 +109,13 @@ class MLDSAKeyPair:
         path = Path(path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         pk_len = len(self.public_key).to_bytes(2, "big")
-        path.write_bytes(b"MLDS" + pk_len + self.public_key + self._secret_key)
+        blob = b"MLDS" + pk_len + self.public_key + self._secret_key
+        # Create/truncate with 0600 atomically to avoid TOCTOU world-readable window
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, blob)
+        finally:
+            os.close(fd)
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -124,13 +131,17 @@ class MLDSAKeyPair:
     def load(cls, path: str | Path) -> "MLDSAKeyPair":
         """Load an ML-DSA-65 key pair from a file saved by :meth:`save`."""
         data = Path(path).expanduser().read_bytes()
-        if data[:4] != b"MLDS":
+        if len(data) < 6 or data[:4] != b"MLDS":
             raise RCANSignatureError(
                 "Not a valid MLDSAKeyPair file (missing MLDS magic)"
             )
         pk_len = int.from_bytes(data[4:6], "big")
+        if pk_len == 0 or len(data) < 6 + pk_len:
+            raise RCANSignatureError("Corrupt MLDSAKeyPair file (truncated public key)")
         pk = data[6 : 6 + pk_len]
         sk = data[6 + pk_len :]
+        if not sk:
+            raise RCANSignatureError("Corrupt MLDSAKeyPair file (missing secret key)")
         kid = hashlib.sha256(pk).hexdigest()[:8]
         return cls(key_id=kid, public_key=pk, _secret_key=sk)
 
@@ -252,8 +263,8 @@ def verify_message(
 
 
 def _canonical_message_bytes(msg: Any) -> bytes:
-    """Return the canonical bytes to sign for a message (stable, sorted JSON)."""
-    payload = {
+    """Return canonical bytes covering all security-critical envelope fields."""
+    payload: dict[str, Any] = {
         "rcan": msg.rcan,
         "msg_id": msg.msg_id,
         "timestamp": msg.timestamp,
@@ -261,7 +272,58 @@ def _canonical_message_bytes(msg: Any) -> bytes:
         "target": str(msg.target),
         "params": msg.params,
     }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    # Bind all security-relevant optional envelope fields when populated
+    optional_scalar_fields = (
+        "sender",
+        "scope",
+        "cloud_provider",
+        "key_id",
+        "sequence_number",
+        "group_id",
+        "proximity_m",
+        "loa",
+        "transport_encoding",
+        "firmware_hash",
+        "attestation_ref",
+        "confidence",
+    )
+    for field_name in optional_scalar_fields:
+        val = getattr(msg, field_name, None)
+        if val is not None:
+            payload[field_name] = val
+
+    sender_type = getattr(msg, "sender_type", None)
+    if sender_type is not None:
+        payload["sender_type"] = (
+            sender_type.value if hasattr(sender_type, "value") else str(sender_type)
+        )
+    msg_type = getattr(msg, "type", None)
+    if msg_type is not None:
+        payload["type"] = int(msg_type) if hasattr(msg_type, "__int__") else msg_type
+    msg_payload = getattr(msg, "payload", None)
+    if msg_payload:
+        payload["payload"] = msg_payload
+    qos = getattr(msg, "qos", 0)
+    if qos:
+        payload["qos"] = qos
+    if getattr(msg, "read_only", False):
+        payload["read_only"] = True
+    if getattr(msg, "presence_verified", False):
+        payload["presence_verified"] = True
+    delegation_chain = getattr(msg, "delegation_chain", None)
+    if delegation_chain:
+        payload["delegation_chain"] = [
+            hop.to_dict() if hasattr(hop, "to_dict") else hop
+            for hop in delegation_chain
+        ]
+    media_chunks = getattr(msg, "media_chunks", None)
+    if media_chunks:
+        payload["media_chunks"] = [
+            chunk.to_dict() if hasattr(chunk, "to_dict") else chunk
+            for chunk in media_chunks
+        ]
+
+    return canonical_json(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +341,7 @@ class KeyPair:
         DeprecationWarning on construction.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         raise DeprecationWarning(
             "Ed25519 KeyPair is deprecated in RCAN v2.2. "
             "Use MLDSAKeyPair (ML-DSA-65, FIPS 204). "

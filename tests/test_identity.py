@@ -261,6 +261,27 @@ class TestValidateRoleForScope:
         ok, _ = validate_role_for_scope(Role.CONTRIBUTOR, "contribute")
         assert ok
 
+    def test_contributor_cannot_escalate_to_control_or_teleop(self):
+        """Regression: CONTRIBUTOR (3) must NOT pass OPERATOR (2) control/teleop scopes."""
+        assert validate_role_for_scope(Role.CONTRIBUTOR, "control")[0] is False
+        assert validate_role_for_scope(Role.CONTRIBUTOR, "teleop")[0] is False
+        assert validate_role_for_scope(Role.CONTRIBUTOR, "config")[0] is False
+        assert validate_role_for_scope(Role.CONTRIBUTOR, "custom_unknown")[0] is False
+
+    def test_m2m_peer_cannot_escalate_to_admin_scopes(self):
+        """Regression: M2M_PEER (5) must NOT pass ADMIN (4) scopes."""
+        assert validate_role_for_scope(Role.M2M_PEER, "config")[0] is False
+        assert validate_role_for_scope(Role.M2M_PEER, "training")[0] is False
+        assert validate_role_for_scope(Role.M2M_PEER, "authority")[0] is False
+        assert validate_role_for_scope(Role.M2M_PEER, "admin")[0] is False
+        assert validate_role_for_scope(Role.M2M_PEER, "safety")[0] is False
+
+    def test_loa_policy_enforced(self):
+        """Regression: LoaPolicy passed to validate_role_for_scope must be honored."""
+        strict = LoaPolicy(min_role_for_control=Role.ADMIN)
+        assert validate_role_for_scope(Role.OPERATOR, "control", policy=strict)[0] is False
+        assert validate_role_for_scope(Role.ADMIN, "control", policy=strict)[0] is True
+
     def test_operator_fails_config(self):
         ok, _ = validate_role_for_scope(Role.OPERATOR, "config")
         assert not ok

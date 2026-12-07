@@ -187,8 +187,8 @@ class TestVerifyRegistryJwt:
         )
         return f"{header}.{payload_b64}.fakesig"
 
-    def test_valid_jwt_no_public_key(self):
-        """JWT with matching issuer and no public key in cache should pass with warning."""
+    def test_unknown_registry_fails_closed(self):
+        """JWT for registry absent from trust cache must fail closed."""
         cache = TrustAnchorCache()
         token = self._make_jwt(
             {
@@ -198,12 +198,64 @@ class TestVerifyRegistryJwt:
             }
         )
         valid, reason = cache.verify_registry_jwt(token, REGISTRY_A)
-        assert valid
-        assert (
-            "trust cache" in reason.lower()
-            or "no public key" in reason.lower()
-            or "structurally" in reason.lower()
+        assert not valid
+        assert "trust cache" in reason.lower()
+
+    def test_missing_exp_rejected(self):
+        """JWT without exp claim must fail closed."""
+        cache = TrustAnchorCache()
+        token = self._make_jwt({"iss": REGISTRY_A, "sub": "RRN-0001"})
+        valid, reason = cache.verify_registry_jwt(token, REGISTRY_A)
+        assert not valid
+        assert "exp" in reason.lower()
+
+    def test_valid_signed_ed25519_jwt_verifies(self):
+        """A genuinely Ed25519-signed JWT verifies against cached trust anchor."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        priv = Ed25519PrivateKey.generate()
+        pub_pem = (
+            priv.public_key()
+            .public_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            .decode()
         )
+        cache = TrustAnchorCache()
+        cache.store(
+            RegistryIdentity(
+                registry_url=REGISTRY_A,
+                tier=RegistryTier.AUTHORITATIVE,
+                public_key_pem=pub_pem,
+                domain="example.com",
+            )
+        )
+        header = (
+            base64.urlsafe_b64encode(json.dumps({"alg": "EdDSA", "typ": "JWT"}).encode())
+            .rstrip(b"=")
+            .decode()
+        )
+        payload = (
+            base64.urlsafe_b64encode(
+                json.dumps({"iss": REGISTRY_A, "sub": "RRN-1", "exp": time.time() + 3600}).encode()
+            )
+            .rstrip(b"=")
+            .decode()
+        )
+        sig = (
+            base64.urlsafe_b64encode(priv.sign(f"{header}.{payload}".encode()))
+            .rstrip(b"=")
+            .decode()
+        )
+        valid, reason = cache.verify_registry_jwt(f"{header}.{payload}.{sig}", REGISTRY_A)
+        assert valid is True
+        assert reason == "ok"
+
+        # Forged signature against same key must fail
+        forged_valid, _ = cache.verify_registry_jwt(f"{header}.{payload}.AAAA", REGISTRY_A)
+        assert forged_valid is False
 
     def test_wrong_issuer(self):
         cache = TrustAnchorCache()

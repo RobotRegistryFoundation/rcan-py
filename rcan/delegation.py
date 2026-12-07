@@ -143,22 +143,50 @@ def add_delegation_hop(
     return msg
 
 
+# §2.7 scope ordering for multi-hop non-escalation validation
+_SCOPE_HIERARCHY: dict[str, int] = {
+    "discover": 1,
+    "status": 2,
+    "observer": 2,
+    "chat": 3,
+    "contribute": 3,
+    "control": 4,
+    "teleop": 4,
+    "operator": 4,
+    "config": 5,
+    "system": 5,
+    "training": 5,
+    "training_data": 5,
+    "authority": 5,
+    "admin": 5,
+    "safety": 6,
+    "estop": 6,
+}
+
+
 def validate_delegation_chain(
     msg: Any,
     get_public_key_fn: Callable[[str], Optional[Any]],
+    *,
+    allow_unsigned: bool = False,
 ) -> tuple[bool, str]:
     """Validate all hops in the delegation chain.
+
+    Rules enforced:
+    - Depth must not exceed :data:`MAX_DELEGATION_DEPTH`.
+    - Every hop MUST carry a valid cryptographic signature (fail closed unless
+      ``allow_unsigned=True`` is explicitly passed for dev/testing).
+    - Scope must not escalate across hops (§2.7: ``scope(i) <= scope(i-1)``).
 
     Args:
         msg:               :class:`~rcan.message.RCANMessage` with delegation_chain.
         get_public_key_fn: Callable ``(issuer_ruri: str) -> KeyPair | None``
                            that resolves a public key for each issuer.
+        allow_unsigned:    If True, skip signature check on hops with empty signature
+                           (unsafe for production; defaults to False).
 
     Returns:
         ``(valid: bool, reason: str)``
-
-    Raises:
-        DelegationChainExceededError: If chain depth > MAX_DELEGATION_DEPTH.
     """
     chain = getattr(msg, "delegation_chain", [])
 
@@ -171,6 +199,7 @@ def validate_delegation_chain(
             f"Delegation chain depth {len(chain)} exceeds maximum {MAX_DELEGATION_DEPTH}"
         )
 
+    prev_scope: Optional[str] = None
     for i, hop_raw in enumerate(chain):
         if isinstance(hop_raw, dict):
             hop = DelegationHop.from_dict(hop_raw)
@@ -179,9 +208,27 @@ def validate_delegation_chain(
         else:
             return False, f"Delegation hop {i} is not a valid DelegationHop"
 
+        if not hop.issuer_ruri:
+            return False, f"Delegation hop {i} missing issuer_ruri"
+        if not hop.scope:
+            return False, f"Delegation hop {i} missing scope"
+
+        # §2.7 non-escalation check across hops
+        if prev_scope is not None:
+            prev_lvl = _SCOPE_HIERARCHY.get(prev_scope.lower())
+            curr_lvl = _SCOPE_HIERARCHY.get(hop.scope.lower())
+            if prev_lvl is not None and curr_lvl is not None and curr_lvl > prev_lvl:
+                return False, (
+                    f"Delegation hop {i} escalates scope from {prev_scope!r} to {hop.scope!r}"
+                )
+        prev_scope = hop.scope
+
         if not hop.signature:
+            if not allow_unsigned:
+                return False, f"Delegation hop {i} is unsigned (signature required)"
             logger.warning(
-                "Delegation hop %d has no signature — skipping verification", i
+                "Delegation hop %d has no signature — skipping verification (allow_unsigned=True)",
+                i,
             )
             continue
 

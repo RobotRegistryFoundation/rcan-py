@@ -244,31 +244,45 @@ class TrustAnchorCache:
                 f"JWT issuer {iss!r} does not match expected registry {registry_url!r}"
             )
 
-        # Expiry check
+        # Expiry check (fail-closed if exp is missing or expired)
         exp = payload.get("exp")
-        if exp is not None and time.time() > float(exp):
+        if exp is None:
+            return False, "JWT missing required exp claim"
+        try:
+            exp_val = float(exp)
+        except (TypeError, ValueError):
+            return False, f"JWT has invalid exp claim: {exp!r}"
+        if time.time() > exp_val:
             return False, "JWT is expired"
 
-        # Trust cache lookup
+        # Trust cache lookup (fail-closed if registry unknown or has no public key)
         identity = self.lookup(registry_url)
-        if identity is None or not identity.public_key_pem:
-            log.warning(
-                "Registry %s not in trust cache or has no public key; "
-                "accepting JWT without cryptographic verification",
-                registry_url,
-            )
-            return True, "structurally valid (no public key for signature check)"
+        if identity is None:
+            return False, f"Registry {registry_url!r} not in trust cache"
+        if not identity.public_key_pem:
+            return False, f"Registry {registry_url!r} has no public key configured"
 
-        # Full Ed25519 verification (requires cryptography)
+        # Full Ed25519 verification (requires cryptography; fail-closed if missing)
         try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # type: ignore[import]
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
                 Ed25519PublicKey,
             )
-            from cryptography.hazmat.primitives.serialization import (  # type: ignore[import]
+            from cryptography.hazmat.primitives.serialization import (
                 load_pem_public_key,
             )
+        except ImportError:
+            return (
+                False,
+                "cryptography package is required for registry JWT verification",
+            )
 
+        try:
             pub_key = load_pem_public_key(identity.public_key_pem.encode())
+            if not isinstance(pub_key, Ed25519PublicKey):
+                return (
+                    False,
+                    f"Registry {registry_url!r} public key is not an Ed25519 key",
+                )
             # JWT signature covers base64url(header) + "." + base64url(payload)
             signing_input = f"{parts[0]}.{parts[1]}".encode()
             sig_b64 = parts[2]
@@ -277,11 +291,6 @@ class TrustAnchorCache:
                 sig_b64 += "=" * padding
             sig_bytes = base64.urlsafe_b64decode(sig_b64)
             pub_key.verify(sig_bytes, signing_input)
-        except ImportError:
-            log.debug(
-                "cryptography package not available; skipping Ed25519 JWT verification"
-            )
-            return True, "structurally valid (cryptography not installed)"
         except Exception as exc:  # noqa: BLE001
             return False, f"JWT signature verification failed: {exc}"
 
@@ -377,13 +386,22 @@ def validate_cross_registry_command(
     source_registry: Optional[str] = None
     if msg.signature and isinstance(msg.signature, dict):
         source_registry = msg.signature.get("registry_url") or msg.signature.get("iss")
+    if not source_registry and msg.params and isinstance(msg.params, dict):
+        source_registry = msg.params.get("source_registry") or msg.params.get(
+            "from_registry"
+        )
 
-    if source_registry:
-        jwt_token = msg.signature.get("value", "") if msg.signature else ""  # type: ignore[union-attr]
-        if jwt_token:
-            valid, reason = trust_cache.verify_registry_jwt(jwt_token, source_registry)
-            if not valid:
-                return False, f"Source registry JWT invalid: {reason}"
+    if source_registry and source_registry != local_registry:
+        jwt_token = ""
+        if msg.signature and isinstance(msg.signature, dict):
+            jwt_token = msg.signature.get("value", "") or ""
+        if not jwt_token and msg.params and isinstance(msg.params, dict):
+            jwt_token = str(msg.params.get("registry_jwt", "") or "")
+        if not jwt_token:
+            return False, f"Cross-registry command from {source_registry!r} missing registry JWT"
+        valid, reason = trust_cache.verify_registry_jwt(jwt_token, source_registry)
+        if not valid:
+            return False, f"Source registry JWT invalid: {reason}"
 
     # Local consent record check
     consent_id = (

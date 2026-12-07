@@ -127,3 +127,28 @@ def test_sign_body_sig_content_irrelevant(mldsa_keypair, ed25519_keypair):
     assert verify_body(s1, base64.b64decode(s1["pq_signing_pub"])) is True
     assert verify_body(s2, base64.b64decode(s2["pq_signing_pub"])) is True
     assert verify_body(s3, base64.b64decode(s3["pq_signing_pub"])) is True
+
+
+def test_verify_body_rejects_mismatched_embedded_pq_pub_or_kid(mldsa_keypair, ed25519_keypair):
+    """Regression: embedded pq_signing_pub and pq_kid must match caller-supplied key."""
+    ed_sec, ed_pub = ed25519_keypair
+    other_pq = generate_ml_dsa_keypair()
+    signed = sign_body(
+        mldsa_keypair, {"x": 1}, ed25519_secret=ed_sec, ed25519_public=ed_pub
+    )
+    swapped = {**signed, "pq_signing_pub": base64.b64encode(other_pq.public_key_bytes).decode()}
+    assert verify_body(swapped, mldsa_keypair.public_key_bytes) is False
+
+    bad_kid = {**signed, "pq_kid": "00000000"}
+    assert verify_body(bad_kid, mldsa_keypair.public_key_bytes) is False
+
+
+def test_verify_body_enforces_pinned_ed25519_pub(mldsa_keypair, ed25519_keypair):
+    """Regression: verify_body must reject mismatched ed25519_pub when pinned."""
+    ed_sec, ed_pub = ed25519_keypair
+    other_ed = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    signed = sign_body(
+        mldsa_keypair, {"x": 1}, ed25519_secret=ed_sec, ed25519_public=ed_pub
+    )
+    assert verify_body(signed, mldsa_keypair.public_key_bytes, ed25519_pub=ed_pub) is True
+    assert verify_body(signed, mldsa_keypair.public_key_bytes, ed25519_pub=other_ed) is False
