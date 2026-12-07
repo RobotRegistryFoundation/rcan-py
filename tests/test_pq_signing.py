@@ -32,8 +32,10 @@ class TestMLDSAKeyPair:
     def test_generate(self):
         kp = MLDSAKeyPair.generate()
         assert len(kp.public_key) == 1952
-        assert kp._secret_key is not None
-        assert len(kp._secret_key) == 4032
+        # New keys hold the 32-byte FIPS 204 seed, not the expanded key.
+        assert kp._seed is not None
+        assert len(kp._seed) == 32
+        assert kp._secret_key is None
         assert len(kp.key_id) == 8
 
     def test_sign_verify_bytes(self, kp):
@@ -65,6 +67,7 @@ class TestMLDSAKeyPair:
         kp.save(path)
         loaded = MLDSAKeyPair.load(path)
         assert loaded.public_key == kp.public_key
+        assert loaded._seed == kp._seed
         assert loaded._secret_key == kp._secret_key
         data = b"roundtrip"
         loaded.verify_bytes(data, loaded.sign_bytes(data))
