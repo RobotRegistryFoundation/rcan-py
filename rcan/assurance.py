@@ -276,7 +276,13 @@ def _require_records(chain: Any, links: bool) -> None:
         if not isinstance(rec, Mapping):
             raise TypeError(f"records[{i}]: not an object")
         seq = rec.get("seq")
-        if not (_is_number(seq) and _finite(seq) and seq == int(seq) and seq >= 0):
+        if not (
+            isinstance(seq, (int, float))
+            and not isinstance(seq, bool)
+            and _finite(seq)
+            and seq == int(seq)
+            and seq >= 0
+        ):
             raise TypeError(f"records[{i}]: seq must be a non-negative integer")
         if links and not (isinstance(rec.get("prev"), str) and isinstance(rec.get("hash"), str)):
             raise TypeError(f"records[{i}]: prev and hash must be strings")
