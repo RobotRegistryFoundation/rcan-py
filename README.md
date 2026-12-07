@@ -41,7 +41,7 @@ pip install rcan[all]     # everything
 
 RCAN signatures are hybrid: ML-DSA-65 (FIPS 204, pure mode, empty context) and
 Ed25519 over the same bytes, and both must verify. New ML-DSA-65 keys are stored
-as the 32-byte FIPS 204 seed. Keys made by rcan 3.9.0 and earlier hold the
+as the 32-byte FIPS 204 seed. Keys made by earlier rcan releases hold the
 4032-byte expanded secret key; those still sign if you install
 `rcan[pq-legacy]` (adds the pure-Python dilithium-py, which is not hardened
 against side channels). Rotate such keys to seed-based ones when you can.
