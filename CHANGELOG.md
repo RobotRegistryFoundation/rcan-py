@@ -1,4 +1,55 @@
-## [Unreleased]
+## [3.11.0] - not yet released
+
+### Added
+
+- `rcan.hitl`: human-in-the-loop approvals with standard RCAN messages, so
+  every gate and client shares one copy of the rules.
+  - `invoke_thought_id` (prefix `invoke-sha256:`), `approvers_from_manifest`,
+    `verify_authorize`, `Approver` and `AuthorizeResult`, lifted from
+    robot-md-gateway `cert/authorize.py` with the same behaviour and deny
+    reasons. robot-md-gateway's RC-004 tests pass against this module
+    unchanged.
+  - Builders for COMMAND (1), PENDING_AUTH (10) and AUTHORIZE (45) that
+    validate against today's rcan-spec schemas, plus `HybridKey` to sign them
+    under RCAN message-signing v1. `unsigned_view` strips the signing members
+    for schema validation.
+  - `verify_against_pending`: checks an AUTHORIZE against the gate's own
+    stored PENDING_AUTH, optionally with `current_tool_args` from the gate's
+    current state (tier, manifest hashes), so a demotion or re-sign voids an
+    approval. `verify_pending_auth`: a client's check of the cell-signed
+    notice before drawing a card. `plan_bytes_match` for the exact plan bytes.
+  - Max age is an argument: `MOVE_MAX_AGE_S` (30 s) for `plan.execute` and
+    `autonomy.lease`, `DEFAULT_MAX_AGE_S` (300 s) otherwise, via
+    `max_age_for`. A `max_age_s` that is negative, not finite, a bool or not a
+    number denies the approval ("max_age_s is invalid"); it never falls back
+    to a longer window.
+  - `TOOL_AUTONOMY_LEASE` (`autonomy.lease`, scope `admin`, 30 s): the
+    full-auto unlock of the rcan-spec HiTL approval assurance proposal (P7).
+  - Approver `purpose` (P3): `approvers_from_manifest` raises `ValueError` for
+    an entry whose `purpose` is set to anything but `hitl_approver`
+    (`APPROVER_PURPOSE`), and `verify_authorize` denies a signer with another
+    purpose.
+  - `verify_authorize(..., pq_key_resolver=...)`: the ML-DSA-65 key may be
+    resolved by `pq_kid` when the message does not embed `pq_signing_pub`.
+    Its hash must still match the pinned approver.
+  - E-stop attestation: `build_estop_attestation_pending`,
+    `verify_estop_attestation`, `estop_statement`. An AUTHORIZE with
+    `tool_name` `safety.estop_attest` (a convention proposed to rcan-spec),
+    valid at most 30 minutes. It is a signed human statement, not machine
+    verification of the stop.
+  - Single use across restarts: `SpentApprovals` takes a write-ahead
+    `journal` and can be `rebuild`-ed from stored records;
+    `JsonlSpentJournal` is a ready file backend (mode 0600, fsync). A journal
+    failure raises `SpentJournalError` and marks nothing.
+  - `approver_entry` and optional `key_storage` / `purpose` members on
+    `safety.hitl_approvers` entries (informational; `purpose` is a proposal).
+- Cross-language vectors at `tests/vectors/hitl/hitl-v1.json` (thought ids,
+  canonical bytes, signed messages from fixed test keys, gate verdicts), with
+  their generator.
+
+These are software checks with no PL or SIL credit (0 PL/SIL). None replaces
+a hardwired ISO 13850 emergency stop, and a software hold must never need an
+AUTHORIZE.
 
 ### Security
 
