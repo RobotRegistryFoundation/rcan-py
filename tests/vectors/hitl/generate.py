@@ -29,11 +29,13 @@ from rcan.hitl import (
     KEY_STORAGE_KEYCHAIN_BIOMETRIC,
     MOVE_MAX_AGE_S,
     THOUGHT_ID_PREFIX,
+    TOOL_AUTONOMY_LEASE,
     TOOL_ESTOP_ATTEST,
     TOOL_PLAN_EXECUTE,
     TOOL_TRUST_PROMOTE,
     HybridKey,
     action_scope,
+    APPROVER_PURPOSE,
     approver_entry,
     build_authorize,
     build_estop_attestation_pending,
@@ -187,6 +189,40 @@ def main() -> None:
         timestamp_ms=T0 + 30_000, message_id="77777777-7777-4777-8777-777777777777",
     )
 
+    # --- full-auto lease (rcan-spec P7 autonomy.lease) ------------------------
+    # tool_args are exactly the rcan-spec fixture's lease preimage, so the
+    # thought_id case below is byte-for-byte the spec's.
+    lease_args = {
+        "robot_id": ROBOT_ID,
+        "from_tier": "L2_SUPERVISED_CHAIN",
+        "to_tier": "L3_AUTONOMOUS_FROZEN",
+        "robot_md_sha256": "a" * 64,
+        "envelope_sha256": "b" * 64,
+        "frozen_skill_hashes": ["d" * 64, "e" * 64],
+        "lease_minutes": 60,
+        "heartbeat_timeout_s": 30,
+        "heartbeat_ed25519_pub": "x0j/dDgBfZrYzj3EqV6lwvOS/mDa8eyIn5wI5G8LLO0=",
+        "heartbeat_device_id": "phone-1",
+        "approver_principal_id": PRINCIPAL,
+        "estop_attest_id": "22222222-2222-4222-8222-222222222222",
+        "evidence_audit_hashes": [c * 64 for c in "12345"],
+    }
+    lease_pending = build_pending_auth(
+        ruri=RURI, tool_name=TOOL_AUTONOMY_LEASE, tool_args=lease_args,
+        proposer_id="agent:example/model-1", model_id="example/model-1", confidence=1.0,
+        session_token=SESSION, timestamp_ms=T0 + 100_000,
+        message_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        command_message_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa0001",
+    )
+    lease_auth = build_authorize(
+        ruri=RURI, thought_id=lease_pending["thought_id"], principal_id=PRINCIPAL,
+        timestamp_ms=T0 + 105_000, message_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    )
+    lease_auth_old = build_authorize(
+        ruri=RURI, thought_id=lease_pending["thought_id"], principal_id=PRINCIPAL,
+        timestamp_ms=T0 + 95_000, message_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbb00ff",
+    )
+
     signed = [
         signed_case("estop_attest_pending", estop_pending, "cell", cell),
         signed_case("estop_attest_authorize", estop_auth, "approver", approver),
@@ -197,6 +233,9 @@ def main() -> None:
         signed_case("trust_promote_pending", promote_pending, "cell", cell),
         signed_case("trust_promote_authorize", promote_auth, "approver", approver),
         signed_case("stranger_authorize", move_auth, "stranger", stranger),
+        signed_case("autonomy_lease_pending", lease_pending, "cell", cell),
+        signed_case("autonomy_lease_authorize", lease_auth, "approver", approver),
+        signed_case("autonomy_lease_authorize_old", lease_auth_old, "approver", approver),
     ]
     by_name = {c["name"]: c["message"] for c in signed}
 
@@ -232,7 +271,12 @@ def main() -> None:
                 "thought_id"),
         verdict("promote_fresh", "trust_promote_authorize", "trust_promote_pending", T0 + 31_000, True),
         verdict("estop_attest_fresh", "estop_attest_authorize", "estop_attest_pending", T0 + 6_000, True),
+        verdict("lease_fresh", "autonomy_lease_authorize", "autonomy_lease_pending", T0 + 110_000, True),
+        verdict("lease_older_than_30s", "autonomy_lease_authorize_old", "autonomy_lease_pending", T0 + 126_000,
+                False, "older than 30 s"),
     ]
+    assert lease_pending["original_command"]["scope"] == "admin"
+    assert lease_pending["expires_at_ms"] == T0 + 100_000 + int(MOVE_MAX_AGE_S * 1000)
     # The PENDING_AUTH (issued T0+60 s) lives 30 s; keep the verdicts honest if constants change.
     assert move_pending["expires_at_ms"] == T0 + 60_000 + int(MOVE_MAX_AGE_S * 1000)
 
@@ -252,7 +296,9 @@ def main() -> None:
             "clock_skew_s": CLOCK_SKEW_S,
             "estop_attest_valid_s": ESTOP_ATTEST_VALID_S,
             "requires_auth_from_role": DEFAULT_REQUIRES_AUTH_FROM_ROLE,
-            "scopes": {t: action_scope(t) for t in (TOOL_PLAN_EXECUTE, TOOL_TRUST_PROMOTE, TOOL_ESTOP_ATTEST)},
+            "scopes": {t: action_scope(t) for t in (TOOL_PLAN_EXECUTE, TOOL_TRUST_PROMOTE, TOOL_ESTOP_ATTEST,
+                                                    TOOL_AUTONOMY_LEASE)},
+            "approver_purpose": APPROVER_PURPOSE,
             "estop_statement_v1_example": estop_statement("estop-main", "1"),
         },
         "test_keys": {
@@ -262,6 +308,12 @@ def main() -> None:
             "stranger": key_entry("stranger", stranger),
         },
         "manifest_safety": {"hitl_approvers": [entry]},
+        "manifest_safety_refused": [
+            {"name": "purpose_not_hitl_approver",
+             "manifest_safety": {"hitl_approvers": [{**entry, "purpose": "robot_identity"}]},
+             "expect_error_contains": "purpose",
+             "note": "P3: a verifier MUST NOT accept a key whose purpose is anything but hitl_approver"},
+        ],
         "thought_id_cases": [
             thought_case("plan_execute", envelope_from_pending(move_pending)),
             thought_case("trust_promote", envelope_from_pending(promote_pending)),
@@ -270,9 +322,13 @@ def main() -> None:
                          {"msg_id": "88888888-8888-4888-8888-888888888888", "ruri": RURI,
                           "scope": "MANIPULATE", "tool_name": "arm.home"},
                          "absent tool_args hash as {}; absent members as null"),
+            thought_case("autonomy_lease",
+                         {"msg_id": "99999999-9999-4999-8999-999999999999", "ruri": RURI, "scope": "admin",
+                          "tool_name": TOOL_AUTONOMY_LEASE, "tool_args": lease_args},
+                         "same preimage as rcan-spec fixtures/hitl-approval preimage_cases autonomy_lease"),
             thought_case("numbers_and_unicode",
                          {"msg_id": "99999999-9999-4999-8999-999999999999", "ruri": RURI, "scope": "control",
-                          "tool_name": "plan.execute",
+                          "tool_name": "x.canonicalization",
                           "tool_args": {"speed": 50.0, "ratio": 0.1, "big": 9007199254740991,
                                         "label": "café ☃", "nested": {"b": [1, 2.5], "a": None}}},
                          "50.0 is written 50; non-ASCII as raw UTF-8; keys sorted by UTF-16 code units"),

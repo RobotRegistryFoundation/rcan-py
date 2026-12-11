@@ -92,6 +92,8 @@ __all__ = [
     "TOOL_TRUST_PROMOTE",
     "TOOL_ESTOP_ATTEST",
     "TOOL_APPROVERS_SET",
+    "TOOL_AUTONOMY_LEASE",
+    "APPROVER_PURPOSE",
     "SIGNING_MEMBERS",
     "SPENT_RECORD_KIND",
     "KEY_STORAGE_KEYCHAIN_BIOMETRIC",
@@ -180,6 +182,14 @@ TOOL_PLAN_EXECUTE = "plan.execute"
 TOOL_TRUST_PROMOTE = "trust.promote"
 TOOL_ESTOP_ATTEST = "safety.estop_attest"
 TOOL_APPROVERS_SET = "approvers.set"
+#: Full-auto unlock (rcan-spec HiTL approval assurance P7, proposal): one
+#: AUTHORIZE promotes one tier and issues a time-boxed autonomy lease.
+TOOL_AUTONOMY_LEASE = "autonomy.lease"
+
+#: The only ``purpose`` an approver entry may declare (P3). An entry with any
+#: other purpose is refused, so a robot identity key or a manifest signing key
+#: can never be read as an approver.
+APPROVER_PURPOSE = "hitl_approver"
 
 #: COMMAND ``scope`` per tool name. Any other tool defaults to ``control``.
 _TOOL_SCOPES: dict[str, str] = {
@@ -187,7 +197,11 @@ _TOOL_SCOPES: dict[str, str] = {
     TOOL_TRUST_PROMOTE: "admin",
     TOOL_ESTOP_ATTEST: "safety",
     TOOL_APPROVERS_SET: "admin",
+    TOOL_AUTONOMY_LEASE: "admin",
 }
+
+#: Tools whose AUTHORIZE may be at most :data:`MOVE_MAX_AGE_S` old.
+_SHORT_LIVED_TOOLS = frozenset({TOOL_PLAN_EXECUTE, TOOL_AUTONOMY_LEASE})
 
 #: Members added by message-signing v1; not part of any message schema.
 SIGNING_MEMBERS = ("pq_kid", "sig", "pq_signing_pub")
@@ -204,7 +218,8 @@ KEY_STORAGE_KEYCHAIN_BIOMETRIC = "keychain-biometric-current-set"
 
 #: The statement a person signs for an E-stop attestation, by version.
 #: ``{stop_device_id}`` is filled from ROBOT.md
-#: ``hardware_safety.physical_estop``.
+#: ``safety.estop.devices[].id`` (robot-md; RCAN ``hardware_safety.physical_estop``
+#: stays a boolean).
 ESTOP_STATEMENTS: dict[str, str] = {
     "1": (
         "I pressed the red hardwired E-stop {stop_device_id}, it stopped the "
@@ -262,8 +277,9 @@ def action_thought_id(
 
 def max_age_for(tool_name: str | None) -> float:
     """How old an AUTHORIZE for ``tool_name`` may be: 30 s for
-    ``plan.execute``, :data:`DEFAULT_MAX_AGE_S` for anything else."""
-    return MOVE_MAX_AGE_S if tool_name == TOOL_PLAN_EXECUTE else DEFAULT_MAX_AGE_S
+    ``plan.execute`` and ``autonomy.lease``, :data:`DEFAULT_MAX_AGE_S` for
+    anything else."""
+    return MOVE_MAX_AGE_S if tool_name in _SHORT_LIVED_TOOLS else DEFAULT_MAX_AGE_S
 
 
 def plan_tool_args(
@@ -355,9 +371,10 @@ class Approver:
 
     An approver is pinned by its full Ed25519 public key and the SHA-256 of
     its full ML-DSA-65 public key. ``pq_kid`` alone is 32 bits and is never
-    trusted as an identity. ``key_storage`` and ``purpose`` are optional and
-    informational: they tell a verifier the assurance level the owner
-    declared, and change nothing in verification.
+    trusted as an identity. ``key_storage`` is optional and informational: it
+    tells a verifier the assurance level the owner declared. ``purpose`` is
+    optional, but when it is set it must be ``hitl_approver``; a verifier
+    refuses a signer with any other purpose.
     """
 
     principal_id: str
@@ -411,6 +428,11 @@ def approvers_from_manifest(safety: object) -> tuple[Approver, ...]:
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"safety.hitl_approvers[{i}].{name} must be a string")
             optional[name] = value
+        if optional["purpose"] is not None and optional["purpose"] != APPROVER_PURPOSE:
+            raise ValueError(
+                f"safety.hitl_approvers[{i}].purpose is {optional['purpose']!r}; "
+                f"an approver's purpose must be {APPROVER_PURPOSE!r}"
+            )
         out.append(
             Approver(
                 principal_id=pid,
@@ -829,7 +851,8 @@ def _verify(
         or not math.isfinite(max_age_s)
         or max_age_s < 0
     ):
-        max_age_s = DEFAULT_MAX_AGE_S
+        # A bad limit is a misconfiguration: deny, never fall back to a longer window.
+        return _deny("max_age_s is invalid")
     if ts > now_ms + CLOCK_SKEW_S * 1000:
         return _deny("AUTHORIZE timestamp_ms is in the future")
     if now_ms - ts > max_age_s * 1000:
@@ -865,6 +888,8 @@ def _verify(
     )
     if approver is None:
         return _deny("AUTHORIZE signer is not one of the manifest's safety.hitl_approvers")
+    if approver.purpose is not None and approver.purpose != APPROVER_PURPOSE:
+        return _deny(f"AUTHORIZE signer's purpose is {approver.purpose!r}, not {APPROVER_PURPOSE!r}")
     if message.get("principal_id") != approver.principal_id:
         return _deny("AUTHORIZE principal_id is not the approver's declared principal_id")
     if not verify_message_v1(message, pq_pub, expected_ed25519_public=approver.ed25519_pub):
@@ -1031,7 +1056,7 @@ def verify_estop_attestation(
     Never raises.
 
     ``stop_device_id``, when given, is the id from the signed ROBOT.md
-    ``hardware_safety.physical_estop``; the attestation must name it. The
+    ``safety.estop.devices``; the attestation must name it. The
     statement shown (``parameters.statement``) must be the exact text of the
     bound ``statement_version``. The result is a signed human statement, not
     machine verification of the stop.

@@ -18,8 +18,17 @@
     current state (tier, manifest hashes), so a demotion or re-sign voids an
     approval. `verify_pending_auth`: a client's check of the cell-signed
     notice before drawing a card. `plan_bytes_match` for the exact plan bytes.
-  - Max age is an argument: `MOVE_MAX_AGE_S` (30 s) for `plan.execute`,
-    `DEFAULT_MAX_AGE_S` (300 s) otherwise, via `max_age_for`.
+  - Max age is an argument: `MOVE_MAX_AGE_S` (30 s) for `plan.execute` and
+    `autonomy.lease`, `DEFAULT_MAX_AGE_S` (300 s) otherwise, via
+    `max_age_for`. A `max_age_s` that is negative, not finite, a bool or not a
+    number denies the approval ("max_age_s is invalid"); it never falls back
+    to a longer window.
+  - `TOOL_AUTONOMY_LEASE` (`autonomy.lease`, scope `admin`, 30 s): the
+    full-auto unlock of the rcan-spec HiTL approval assurance proposal (P7).
+  - Approver `purpose` (P3): `approvers_from_manifest` raises `ValueError` for
+    an entry whose `purpose` is set to anything but `hitl_approver`
+    (`APPROVER_PURPOSE`), and `verify_authorize` denies a signer with another
+    purpose.
   - `verify_authorize(..., pq_key_resolver=...)`: the ML-DSA-65 key may be
     resolved by `pq_kid` when the message does not embed `pq_signing_pub`.
     Its hash must still match the pinned approver.

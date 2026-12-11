@@ -21,10 +21,13 @@ from rcan.hitl import (  # noqa: E402
     KEY_STORAGE_KEYCHAIN_BIOMETRIC,
     MOVE_MAX_AGE_S,
     SPENT_RECORD_KIND,
+    APPROVER_PURPOSE,
+    TOOL_AUTONOMY_LEASE,
     TOOL_ESTOP_ATTEST,
     TOOL_PLAN_EXECUTE,
     TOOL_TRUST_PROMOTE,
     Approver,
+    action_scope,
     HybridKey,
     JsonlSpentJournal,
     SpentApprovals,
@@ -224,8 +227,37 @@ def test_max_age_is_configurable_and_30_s_for_moves():
     r = _check(env, auth, now_ms=now, max_age_s=MOVE_MAX_AGE_S)
     assert not r.accepted and "older than 30 s" in r.reason
     assert _check(env, auth, now_ms=now, max_age_s=60).accepted
-    for bad in (float("inf"), float("nan"), -1, True):
-        assert _check(env, auth, now_ms=now, max_age_s=bad).accepted  # falls back to 300 s
+    for bad in (float("inf"), float("nan"), -1, True, "30"):
+        r = _check(env, auth, now_ms=now, max_age_s=bad)  # a bad limit denies, never widens
+        assert not r.accepted and "max_age_s is invalid" in r.reason
+
+
+def test_autonomy_lease_is_an_admin_action_with_a_30_s_limit():
+    assert TOOL_AUTONOMY_LEASE == "autonomy.lease"
+    assert action_scope(TOOL_AUTONOMY_LEASE) == "admin"
+    assert max_age_for(TOOL_AUTONOMY_LEASE) == MOVE_MAX_AGE_S == 30.0
+    pending = build_pending_auth(ruri=RURI, tool_name=TOOL_AUTONOMY_LEASE, tool_args={"lease_minutes": 60},
+                                 proposer_id="agent:x", model_id="x", confidence=1.0,
+                                 session_token=SESSION)
+    assert pending["original_command"]["scope"] == "admin"
+    env = envelope_from_pending(pending)
+    assert env["scope"] == "admin" and pending["thought_id"] == invoke_thought_id(env)
+
+
+def test_an_approver_with_another_purpose_is_refused():
+    entry = approver_entry("operator", SIGNER.key, purpose="robot_identity")
+    with pytest.raises(ValueError, match="purpose"):
+        approvers_from_manifest({"hitl_approvers": [entry]})
+    # an Approver built in code with another purpose is denied at verification too
+    env = _envelope()
+    auth = SIGNER.authorize(env)
+    wrong = (Approver("operator", SIGNER.key.ed25519_public, SIGNER.key.pq_pub_sha256,
+                      purpose="robot_identity"),)
+    r = verify_authorize(auth, envelope=env, approvers=wrong, now_ms=_now())
+    assert not r.accepted and "purpose" in r.reason
+    right = (Approver("operator", SIGNER.key.ed25519_public, SIGNER.key.pq_pub_sha256,
+                      purpose=APPROVER_PURPOSE),)
+    assert verify_authorize(auth, envelope=env, approvers=right, now_ms=_now()).accepted
 
 
 # --- single use ---------------------------------------------------------------
@@ -381,7 +413,7 @@ def test_gate_flow_end_to_end_with_current_state():
                                now_ms=pending["expires_at_ms"] + 1)
     assert not r.accepted and "expired" in r.reason
     # a PENDING_AUTH whose thought_id was edited no longer names its command
-    forged = {**pending, "thought_id": auth["thought_id"][:-1] + "0"}
+    forged = {**pending, "thought_id": auth["thought_id"][:-1] + ("1" if auth["thought_id"].endswith("0") else "0")}
     assert not verify_against_pending(auth, pending=forged, approvers=(SIGNER.approver,), now_ms=now).accepted
     assert not verify_pending_auth(cell.sign(forged), cell_ml_dsa_public=cell.ml_dsa_public,
                                    cell_ed25519_public=cell.ed25519_public).accepted
@@ -513,3 +545,17 @@ def test_vector_verdicts(case):
     assert accepted is case["expect_accepted"], r.reason
     if "expect_reason_contains" in case:
         assert case["expect_reason_contains"] in r.reason
+
+
+@pytest.mark.parametrize("case", VECTORS["manifest_safety_refused"], ids=lambda c: c["name"])
+def test_vector_refused_manifests(case):
+    with pytest.raises(ValueError, match=case["expect_error_contains"]):
+        approvers_from_manifest(case["manifest_safety"])
+
+
+def test_vector_lease_thought_id_matches_rcan_spec_fixture():
+    (case,) = [c for c in VECTORS["thought_id_cases"] if c["name"] == "autonomy_lease"]
+    # rcan-spec fixtures/hitl-approval/hitl-approval-v0.1.json preimage_cases[autonomy_lease]
+    assert case["thought_id"] == (
+        "invoke-sha256:7200053057c5fa19920e0c35574069fe317f0f45afdfebe43d2c9b573d6b5851"
+    )
